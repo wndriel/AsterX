@@ -122,6 +122,23 @@ Todos os 19 itens da análise foram corrigidos em `voidhub.luau`. O comportament
 | 18 | Rotação deitada | `syncCharacterToFloat` usa apenas yaw (`CFrame.Angles(0, yaw, 0)`). |
 | 19 | `firetouchinterest` tardio | Verificação prévia em `startFarm`; sem a função o farm não inicia e um toast avisa. |
 
+### Correções da v3.1 (validadas em jogo real)
+
+O teste em execução revelou duas coisas que a análise estática não pegava:
+
+1. **O payload real do `CoinCollected` é `(tipo: string, atual: number, capacidade: number, extra: table)`** — ex.: `("SnowToken", 1, 50, {...})`. O código v3 lia `b` como `number` e caía no fallback, sem conseguir sincronizar a bolsa.
+2. **Os labels `MainGUI.Game.CoinBags.Container.<Tipo>.Coins` mostram saldo de lobby, não a bolsa da rodada** — todos ficam em `0` durante o farm. Como `readBagFromUI` aceitava número puro, ele travava a bolsa em `0` e nenhuma coleta era confirmada (`stats.coins` ficava zerado).
+
+Correções aplicadas:
+
+| Item | Correção |
+|---|---|
+| Fonte da bolsa | O remote detectado passa a ser autoritativo (`state.remoteBag`), com validade de 5 s. |
+| Fallback de confirmação | Se o remote atrasar depois de a moeda sumir, a bolsa é rechecada por 3 ticks antes de desistir. |
+| Capacidade | `bagCapacity()` usa a capacidade enviada pelo servidor; `MAX_COINS` fica só como valor de UI. |
+
+Resultado do teste (execução real, 2 mapas e 1 reset): 69 moedas confirmadas, bolsa enchendo até `50/50`, reset automático disparado e `resets = 1`, retomando o farm sozinho no mapa seguinte.
+
 ## Estado
 
 O código da v3 já está corrigido e publicado. A tabela acima mapeia cada falha descrita em [`ANALISE.md`](./ANALISE.md) para a correção correspondente no script.

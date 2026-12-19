@@ -432,3 +432,12 @@ A checagem `if type(firetouchinterest) ~= "function"` ocorre dentro de `touchCoi
 ## Status na v3
 
 Todos os 18 itens acima (mais o de `firetouchinterest`) foram **corrigidos** em `voidhub.luau`. Cada seção mantém a linha e a sugestão originais como referência histórica; a correspondência entre falha e correção está na tabela "Correções aplicadas na v3" do [`README.md`](./README.md).
+
+## Achados do teste em jogo (v3.1)
+
+A execução real no jogo mostrou duas premissas erradas na v2/v3, que a leitura estática não revelava:
+
+- **`CoinCollected` recebe `(tipo, atual, capacidade, extra)`**, não um único número. Exemplo capturado: `("SnowToken", 1, 50, table)`. O contador é cumulativo e chega depois de a moeda sumir.
+- **Os labels de moedas em `MainGUI.Game.CoinBags` são saldo de lobby** (sempre `0` durante o farm), não a bolsa da rodada. A v2 escolhia um deles por heurística de nome e ficava presa em `0`.
+
+Os itens 2 (reset fantasma), 4 (confirmação falsa), 5 (semântica do remote) e 11 (leitura frágil) acima dependiam dessas premissas; as correções correspondentes na v3.1 estão descritas no README.

@@ -18,6 +18,15 @@
       9. Preset Custom editável (MAX COINS na aba Calibration); toasts sem
          sobreposição e largura por caractere UTF-8.
       10. Voo não deita o personagem (yaw only); preflight de firetouchinterest.
+    Correções v3.1 (validadas em jogo real):
+      11. Payload real do CoinCollected descoberto: (tipo, atual, capacidade).
+          Nesta ordem o remote passa a ser a fonte autoritativa da bolsa, com
+          janela de validade de 5 s; a UI Coins mostra saldo do lobby, não a
+          bolsa da rodada, e por isso nunca serve de confirmação.
+      12. Confirmação tolera o atraso do remote: recheca a bolsa por 3 ticks
+          depois de a moeda sumir, em vez de desistir de imediato.
+      13. Capacidade real da bolsa vem do remote (bagCapacity); MAX_COINS fica
+          como valor de UI/fallback.
 ]]
 
 --// Ambiente e hub antigo (parado/destruido apenas no final, apos o novo carregar)
@@ -110,6 +119,7 @@ end
 local state = {
     running = false, busy = false, status = "Idle", stopReason = nil,
     bag = 0, localBag = 0, hasBagUI = false, uiSyncWindow = 0,
+    remoteBag = nil,
     floatPart = nil, floatSync = nil, floatActive = false,
     activeTween = nil, cooldown = {}, currentContainer = nil,
     lastReset = 0, stats = { coins = 0, resets = 0 },
@@ -306,7 +316,15 @@ local function bindCoinRemote(attempt)
     pcall(function()
         local remote = findCoinRemote()
         if remote then
-            coinRemoteConn = remote.OnClientEvent:Connect(function(a, b)
+            coinRemoteConn = remote.OnClientEvent:Connect(function(a, b, c)
+                -- v3.1: payload real do jogo: (tipo, atual, capacidade)
+                if type(a) == "string" and type(b) == "number" and type(c) == "number"
+                    and c > 0 and b >= 0 and b <= c then
+                    state.remoteBag = { type = a, count = b, cap = c, at = os.clock() }
+                    state.localBag = b
+                    return
+                end
+                -- fallback: total acumulado OU incremento
                 local amount = toNum(b) or toNum(a)
                 if amount and amount > 0 then
                     if amount > state.localBag then
@@ -347,8 +365,20 @@ local function refreshBag()
 end
 
 local function currentBag()
+    -- v3.1: o remote entrega a bolsa real da rodada (tipo, atual, capacidade).
+    -- A UI Coins mostra saldo do lobby, nao a bolsa, entao o remote tem prioridade.
+    if state.remoteBag and os.clock() - state.remoteBag.at < 5 then
+        return state.remoteBag.count
+    end
     if state.hasBagUI then return state.bag end
     return state.localBag
+end
+
+local function bagCapacity()
+    if state.remoteBag and os.clock() - state.remoteBag.at < 5 then
+        return state.remoteBag.cap
+    end
+    return CONFIG.MAX_COINS
 end
 
 --// Voo
@@ -555,6 +585,13 @@ local function flyToCoinElaborate(coin, container)
         end
         task.wait(0.04)
     end
+    -- v3.1: o remote pode chegar depois da moeda sumir; confere de novo antes de desistir
+    if not confirmed then
+        for _ = 1, 3 do
+            if currentBag() > beforeBag then confirmed = true break end
+            task.wait(0.05)
+        end
+    end
 
     if not confirmed then
         if isLiveCoin(coin) then
@@ -637,6 +674,7 @@ local function handleFullBag()
         task.wait(1.2)
         state.bag = 0
         state.localBag = 0
+        state.remoteBag = nil
         state.cooldown = {}
         state.uiSyncWindow = os.clock() + 8
         state.stats.resets += 1
@@ -680,11 +718,12 @@ local function farmStep()
         state.currentContainer = container
         state.cooldown = {}
         state.localBag = 0
+        state.remoteBag = nil
         state.uiSyncWindow = os.clock() + 8
         state.status = "Novo mapa"
     end
     refreshBag()
-    if currentBag() >= CONFIG.MAX_COINS then
+    if currentBag() >= bagCapacity() then
         if CONFIG.AUTO_RESET then
             handleFullBag()
         else
@@ -776,7 +815,7 @@ local function startFarm()
     while state.busy do task.wait(0.03) end
     if type(firetouchinterest) ~= "function" then
         state.status = "firetouchinterest indisponivel"
-        toast and toast("Executor sem firetouchinterest", COLORS and COLORS.red)
+        if toast then toast("Executor sem firetouchinterest", COLORS and COLORS.red) end
         return
     end
     state.generation = (state.generation or 0) + 1
@@ -785,6 +824,7 @@ local function startFarm()
     state.stopReason = nil
     state.bag = readBagFromUI() or 0
     state.localBag = 0
+    state.remoteBag = nil
     state.cooldown = {}
     state.uiSyncWindow = os.clock() + 8
     if CONFIG.ANTI_AFK then startAfk() end
@@ -1288,7 +1328,7 @@ task.spawn(function()
     while uiAlive and gui.Parent do
         pcall(function()
             local bag = currentBag()
-            local limit = math.max(1, CONFIG.MAX_COINS)
+            local limit = math.max(1, bagCapacity())
             progText.Text = string.format("%d / %d", bag, limit)
             local ratio = math.clamp(bag / limit, 0, 1)
             progFill.Size = UDim2.new(ratio, 0, 1, 0)
