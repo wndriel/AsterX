@@ -1,9 +1,11 @@
 --[[
-    ASTERX | BOUNDARY EDITION — v3 (KNIFE + PERSIST)
+    ASTERX | BOUNDARY EDITION — v4.2 (KNIFE + PERSIST + SMOOTH)
     v2: correção do voo, checkbox Auto Reset.
-    v3: Auto Knife Farm, persistência em disco, background metal,
-        fontes abstratas (Jura + RobotoMono), rename para ASTERX.
-    Migração automática de voidhub_*.json → asterx_*.json.
+    v3: Auto Knife Farm, persistência em disco, fontes abstratas, rename ASTERX.
+    v4: background procedural animado, cache de bag label, GUI em chunks.
+    v4.1: Kill Competition (preserva último alvo), contador +1 por kill confirmado.
+    v4.2: kill confirmation polling (1s), recently-killed exclusion (2s grace),
+          full English UI.
 ]]
 
 --// Cleanup
@@ -39,7 +41,7 @@ local LocalPlayer = Players.LocalPlayer
 while not LocalPlayer do task.wait(0.1); LocalPlayer = Players.LocalPlayer end
 local PlayerGui = LocalPlayer:WaitForChild("PlayerGui")
 
---// Persistência em arquivo (sobrevive a rejoin / reinício do executor)
+--// Disk persistence
 local CONFIG_FILE = "asterx_config.json"
 local STATS_FILE  = "asterx_stats.json"
 local LEGACY_CONFIG_FILE = "voidhub_config.json"
@@ -75,7 +77,7 @@ local function readJsonWithFallback(newPath, legacyPath)
     return readJson(legacyPath)
 end
 
---// Config fronteira
+--// Config
 local DEFAULTS = {
     BASE_SPEED   = 54,
     SPEED_VAR    = 0.15,
@@ -94,12 +96,13 @@ local DEFAULTS = {
     KNIFE_RANGE          = 14,
     KNIFE_APPROACH_SPEED = 60,
     KNIFE_TARGET_RADIUS  = 35,
+    KILL_CONFIRM_TIMEOUT = 1.0,
+    RECENT_KILL_GRACE    = 2.0,
 }
 
 local CONFIG = {}
 for k, v in pairs(DEFAULTS) do CONFIG[k] = v end
 
--- Ordem: arquivo (novo → legado) → getgenv (fallback de sessão)
 do
     local loadedFromFile = false
     local fileCfg = readJsonWithFallback(CONFIG_FILE, LEGACY_CONFIG_FILE)
@@ -129,7 +132,7 @@ local state = {
     stats = { coins = 0, resets = 0, knifeHits = 0 },
 }
 
---// Persistência de stats
+--// Stats persistence
 local statsDirty = false
 local function markStatsDirty() statsDirty = true end
 
@@ -180,7 +183,7 @@ local function stopAfk()
     if afkConn then pcall(function() afkConn:Disconnect() end); afkConn = nil end
 end
 
---// Moedas
+--// Coins
 local function isLiveCoin(o)
     return o and o.Parent
         and o.Name == "Coin_Server"
@@ -227,9 +230,9 @@ local function inRound()
     return cc ~= nil, cc
 end
 
-local function pickCoin(origin, maxDist)
-    local _, container, coins = findActiveMapAndContainer()
-    if not container then return nil, nil, nil end
+local function pickCoin(origin, maxDist, container)
+    if not container or not container.Parent then return nil, nil end
+    local coins = getLiveCoins(container)
     local best, bestD
     local now = os.clock()
     for _, coin in ipairs(coins) do
@@ -241,14 +244,24 @@ local function pickCoin(origin, maxDist)
             end
         end
     end
-    return best, bestD, container
+    return best, bestD
 end
 
---// Bag
+--// Bag reading with cache
+local bagLabel = nil
 local function readBagFromUI()
+    if bagLabel and bagLabel.Parent then
+        local ok, txt = pcall(function() return tostring(bagLabel.Text or "") end)
+        if ok then
+            local v = tonumber(txt:match("(%d+)%s*/")) or tonumber(txt:match("^%s*(%d+)%s*$"))
+            if v and v >= 0 and v <= CONFIG.MAX_COINS + 10 then
+                return v
+            end
+        end
+        bagLabel = nil
+    end
     local gui = PlayerGui:FindFirstChild("MainGUI")
     if not gui then return nil end
-    local best
     for _, o in ipairs(gui:GetDescendants()) do
         if o:IsA("TextLabel") or o:IsA("TextBox") then
             local txt = tostring(o.Text or "")
@@ -260,15 +273,15 @@ local function readBagFromUI()
                     if not p then break end
                     local n = string.lower(p.Name)
                     if n:find("coin", 1, true) or n:find("bag", 1, true) then
-                        if not best or v > best then best = v end
-                        break
+                        bagLabel = o
+                        return v
                     end
                     p = p.Parent
                 end
             end
         end
     end
-    return best
+    return nil
 end
 
 local coinRemoteConn
@@ -304,7 +317,7 @@ local function currentBag()
     return state.localBag
 end
 
---// Voo
+--// Flight
 local function setCollision(enabled)
     local c = getChar(); if not c then return end
     for _, part in ipairs(c:GetDescendants()) do
@@ -396,11 +409,11 @@ local function stopFlight()
     if h then pcall(function() h.PlatformStand = false; h.AutoRotate = true end) end
 end
 
---// Coleta
+--// Collection
 local function touchCoinSafe(coin, root)
     if not coin or not coin.Parent or not root or not root.Parent then return false end
     if type(firetouchinterest) ~= "function" then
-        state.status = "firetouchinterest indisponivel"
+        state.status = "firetouchinterest unavailable"
         return false
     end
     local okD, dist = pcall(function() return (root.Position - coin.Position).Magnitude end)
@@ -479,20 +492,20 @@ local function flyToCoinElaborate(coin, container)
 
     if not confirmed then
         state.cooldown[coin] = os.clock() + 1.5
-        state.status = "Moeda sem confirmacao"
+        state.status = "Coin not confirmed"
     else
         state.cooldown[coin] = nil
         state.stats.coins += 1
         markStatsDirty()
         if not state.hasBagUI then state.localBag += 1 end
-        state.status = "Moeda confirmada"
+        state.status = "Coin confirmed"
     end
 
     task.wait(CONFIG.POST_DELAY * (0.85 + math.random() * 0.3))
     return confirmed
 end
 
---// [KNIFE] ==================== KNIFE FARM ====================
+--// KNIFE — Kill Competition (v4.2)
 local KNIFE_PATTERNS = {"knife","faca","blade","dagger","sword","katana","stiletto","machete","adaga"}
 
 local function isKnifeTool(tool)
@@ -539,23 +552,40 @@ local function ensureKnifeEquipped()
     return tool
 end
 
+-- recentlyKilled: weak-key map from Humanoid → tick() when we killed it
+-- Excludes from count/target for RECENT_KILL_GRACE seconds to absorb
+-- client-side HP replication lag after death.
+local recentlyKilled = setmetatable({}, { __mode = "k" })
+
+local function markKilled(hum)
+    if hum then recentlyKilled[hum] = tick() end
+end
+
+local function isRecentlyKilled(hum)
+    if not hum then return false end
+    local t = recentlyKilled[hum]
+    if not t then return false end
+    return (tick() - t) < CONFIG.RECENT_KILL_GRACE
+end
+
 local function findKnifeTarget(maxDist)
     local root = getRoot()
     if not root then return nil, nil end
     local myChar = getChar()
+    local myPlr = LocalPlayer
     local best, bestD
     local searchRadius = maxDist or CONFIG.KNIFE_TARGET_RADIUS
 
     for _, obj in ipairs(workspace:GetChildren()) do
         if obj ~= myChar and obj:IsA("Model") then
             local hum = obj:FindFirstChildOfClass("Humanoid")
-            if hum and hum.Health > 0 then
+            if hum and hum.Health > 0 and not isRecentlyKilled(hum) then
                 local hrp = obj:FindFirstChild("HumanoidRootPart")
                     or obj:FindFirstChild("Torso")
                     or obj:FindFirstChild("UpperTorso")
                 if hrp then
                     local plr = Players:GetPlayerFromCharacter(obj)
-                    if plr == nil or plr ~= LocalPlayer then
+                    if plr == nil or plr ~= myPlr then
                         local ok, d = pcall(function() return (hrp.Position - root.Position).Magnitude end)
                         if ok and d <= searchRadius and (not bestD or d < bestD) then
                             best, bestD = hrp, d
@@ -568,19 +598,47 @@ local function findKnifeTarget(maxDist)
     return best, bestD
 end
 
+local function countAliveTargets()
+    local count = 0
+    local myChar = getChar()
+    local myPlr = LocalPlayer
+    for _, obj in ipairs(workspace:GetChildren()) do
+        if obj ~= myChar and obj:IsA("Model") then
+            local hum = obj:FindFirstChildOfClass("Humanoid")
+            if hum and hum.Health > 0 and not isRecentlyKilled(hum) then
+                local hrp = obj:FindFirstChild("HumanoidRootPart")
+                    or obj:FindFirstChild("Torso")
+                    or obj:FindFirstChild("UpperTorso")
+                if hrp then
+                    local plr = Players:GetPlayerFromCharacter(obj)
+                    if plr == nil or plr ~= myPlr then
+                        count += 1
+                    end
+                end
+            end
+        end
+    end
+    return count
+end
+
 local knifeCooldownUntil = 0
 
 local function tryAttackKnife(targetPart)
-    if os.clock() < knifeCooldownUntil then return false end
+    if tick() < knifeCooldownUntil then return false end
     local tool = ensureKnifeEquipped()
     if not tool then
-        state.status = "Faca nao encontrada"
+        state.status = "Knife not found"
         return false
     end
     local root = getRoot()
     if not root or not targetPart or not targetPart.Parent then return false end
     local okD, dist = pcall(function() return (root.Position - targetPart.Position).Magnitude end)
     if not okD or dist > CONFIG.KNIFE_RANGE then return false end
+
+    -- Capture HP before the strike
+    local hum = targetPart.Parent:FindFirstChildOfClass("Humanoid")
+    local beforeHP = hum and hum.Health or 0
+
     local ok = pcall(function() tool:Activate() end)
     if not ok then
         pcall(function()
@@ -588,10 +646,33 @@ local function tryAttackKnife(targetPart)
             VirtualUser:ClickButton1(Vector2.new(0, 0))
         end)
     end
-    knifeCooldownUntil = os.clock() + CONFIG.KNIFE_COOLDOWN
-    state.stats.knifeHits += 1
-    markStatsDirty()
-    state.status = string.format("Golpe de faca (%.0f studs)", dist)
+    knifeCooldownUntil = tick() + CONFIG.KNIFE_COOLDOWN
+
+    -- Poll up to KILL_CONFIRM_TIMEOUT for kill (server replication can lag)
+    local killed = false
+    if hum and beforeHP > 0 then
+        local deadline = tick() + CONFIG.KILL_CONFIRM_TIMEOUT
+        while tick() < deadline and state.running do
+            local okCheck, isDead = pcall(function()
+                if not hum or not hum.Parent then return true end
+                return hum.Health <= 0
+            end)
+            if okCheck and isDead then
+                killed = true
+                break
+            end
+            task.wait(0.03)
+        end
+    end
+
+    if killed then
+        markKilled(hum)
+        state.stats.knifeHits += 1
+        markStatsDirty()
+        state.status = string.format("Knife kill (%.0f studs)", dist)
+    else
+        state.status = string.format("Knife hit (%.0f studs)", dist)
+    end
     return true
 end
 
@@ -634,15 +715,20 @@ end
 
 local function knifeStep()
     if not CONFIG.KNIFE_ENABLED then return false end
-    if os.clock() < knifeCooldownUntil then
+    if tick() < knifeCooldownUntil then
         task.wait(0.05)
         return true
+    end
+    -- Kill Competition: preserve the last alive target (don't end the round)
+    if countAliveTargets() <= 1 then
+        state.status = "Last target preserved"
+        return false
     end
     local target, dist = findKnifeTarget()
     if not target then return false end
 
     if dist and dist > CONFIG.KNIFE_RANGE then
-        state.status = string.format("Aproximando alvo (%.0f studs)", dist)
+        state.status = string.format("Approaching target (%.0f studs)", dist)
         if not state.floatActive then
             if not startFlight() then return false end
         end
@@ -663,7 +749,7 @@ end
 local function handleFullBag()
     if os.clock() - state.lastReset < 2 then return end
     state.lastReset = os.clock()
-    state.status = "Limite atingido; reiniciando"
+    state.status = "Limit reached; resetting"
     stopFlight()
     task.wait(0.4)
     local h = getHumanoid()
@@ -676,21 +762,21 @@ local function handleFullBag()
         state.cooldown = {}
         state.stats.resets += 1
         markStatsDirty()
-        state.status = "Respawn concluido"
+        state.status = "Respawn complete"
     end
 end
 
---// Loop
+--// Main loop
 local function farmStep()
     local root = getRoot()
     if not root or not root.Parent or not root:IsDescendantOf(workspace) then
-        state.status = "Aguardando personagem"
+        state.status = "Waiting for character"
         stopFlight()
         return
     end
     local active, container = inRound()
     if not active then
-        state.status = "Aguardando rodada"
+        state.status = "Waiting for round"
         if state.floatActive then stopFlight() end
         state.currentContainer = nil
         state.cooldown = {}
@@ -702,7 +788,7 @@ local function farmStep()
     if state.currentContainer ~= container then
         state.currentContainer = container
         state.cooldown = {}
-        state.status = "Novo mapa"
+        state.status = "New map"
     end
     refreshBag()
     if currentBag() >= CONFIG.MAX_COINS then
@@ -710,12 +796,12 @@ local function farmStep()
             handleFullBag()
         else
             state.running = false
-            state.status = "Limite (Auto Reset OFF)"
+            state.status = "Limit (Auto Reset OFF)"
         end
         return
     end
     if not state.floatActive and not startFlight() then
-        state.status = "Falha ao iniciar movimento"
+        state.status = "Failed to start movement"
         task.wait(0.2)
         return
     end
@@ -730,14 +816,14 @@ local function farmStep()
         end
     end
 
-    local coin, dist, selected = pickCoin(fp.Position, CONFIG.MAX_TP_DIST)
+    local coin, dist = pickCoin(fp.Position, CONFIG.MAX_TP_DIST, container)
     if not coin then
-        state.status = "Nenhuma moeda no alcance"
+        state.status = "No coins in range"
         task.wait(0.12)
         return
     end
-    state.status = string.format("Indo ate moeda (%.0f studs)", dist or 0)
-    flyToCoinElaborate(coin, selected)
+    state.status = string.format("Moving to coin (%.0f studs)", dist or 0)
+    flyToCoinElaborate(coin, container)
 end
 
 local function farmLoop(gen)
@@ -746,7 +832,7 @@ local function farmLoop(gen)
     while state.running and gen == state.generation do
         local ok, err = pcall(farmStep)
         if not ok then
-            state.status = "Erro: " .. tostring(err):sub(1, 60)
+            state.status = "Error: " .. tostring(err):sub(1, 60)
             task.wait(0.3)
         else
             task.wait(CONFIG.LOOP_DELAY + math.random() * 0.04)
@@ -780,7 +866,7 @@ local function startFarm()
     task.spawn(farmLoop, gen)
 end
 
---// Limpeza respawn
+--// Respawn cleanup
 local function onGone() pcall(stopFlight) end
 LocalPlayer.CharacterRemoving:Connect(onGone)
 LocalPlayer.CharacterAdded:Connect(function(char)
@@ -801,8 +887,8 @@ local COLORS = {
     bg      = Color3.fromRGB(6, 6, 8),
     panel   = Color3.fromRGB(18, 18, 22),
     panel2  = Color3.fromRGB(32, 32, 38),
-    purple  = Color3.fromRGB(210, 210, 220),   -- prata (era roxo)
-    purpleD = Color3.fromRGB(75, 75, 85),      -- cinza (era roxo escuro)
+    purple  = Color3.fromRGB(210, 210, 220),
+    purpleD = Color3.fromRGB(75, 75, 85),
     white   = Color3.fromRGB(245, 245, 250),
     muted   = Color3.fromRGB(130, 130, 140),
     green   = Color3.fromRGB(160, 220, 180),
@@ -811,9 +897,32 @@ local COLORS = {
     redD    = Color3.fromRGB(80, 30, 40),
 }
 
+local RISKY_PROPS = {
+    GradientType = true,
+    CornerRadius = true,
+    ApplyStrokeMode = true,
+    ClearTextOnFocus = true,
+    TextWrapped = true,
+    ScaleType = true,
+    ImageTransparency = true,
+    BorderSizePixel = true,
+    AutoButtonColor = true,
+    AnchorPoint = true,
+    ZIndex = true,
+    Active = true,
+}
+
 local function mk(cls, props, parent)
     local o = Instance.new(cls)
-    for k, v in pairs(props or {}) do pcall(function() o[k] = v end) end
+    if props then
+        for k, v in pairs(props) do
+            if RISKY_PROPS[k] then
+                pcall(function() o[k] = v end)
+            else
+                o[k] = v
+            end
+        end
+    end
     o.Parent = parent
     return o
 end
@@ -917,63 +1026,122 @@ local function toast(text, color)
     end)
 end
 
--- Janela
+-- Main window
 local main = mk("Frame", {
     Size = UDim2.fromOffset(380, 468),
     Position = UDim2.new(0.5, -190, 0.5, -234),
     BackgroundColor3 = COLORS.bg,
     BorderSizePixel = 0,
     Active = false,
+    ClipsDescendants = true,
     ZIndex = 1,
 }, gui)
-round(main, 14); stroke(main, COLORS.purple, 2)
+round(main, 14)
+local mainStroke = stroke(main, COLORS.purple, 2)
 
--- === Background: animated lava-glass ===
--- Low-contrast radial color pools drift behind the controls for a soft lava-lamp effect.
+TweenService:Create(mainStroke,
+    TweenInfo.new(3.5, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut, -1, true),
+    { Thickness = 2.8 }):Play()
+
+-- ==================== BACKGROUND (animated monochrome) ====================
 mk("UIGradient", {
     Rotation = 135,
     Color = ColorSequence.new({
-        ColorSequenceKeypoint.new(0.00, Color3.fromRGB(8, 10, 16)),
-        ColorSequenceKeypoint.new(0.48, Color3.fromRGB(17, 19, 28)),
-        ColorSequenceKeypoint.new(1.00, Color3.fromRGB(7, 8, 13)),
+        ColorSequenceKeypoint.new(0.00, Color3.fromRGB(4, 4, 6)),
+        ColorSequenceKeypoint.new(0.35, Color3.fromRGB(20, 20, 28)),
+        ColorSequenceKeypoint.new(0.50, Color3.fromRGB(32, 32, 42)),
+        ColorSequenceKeypoint.new(0.65, Color3.fromRGB(20, 20, 28)),
+        ColorSequenceKeypoint.new(1.00, Color3.fromRGB(4, 4, 6)),
     }),
 }, main)
 
-local function addLavaBlob(color, size, startPos, endPos, duration, alpha)
-    local blob = mk("Frame", {
-        Name = "LavaBlob",
-        Size = UDim2.fromOffset(size, size),
-        Position = startPos,
-        AnchorPoint = Vector2.new(0.5, 0.5),
-        BackgroundColor3 = color,
-        BackgroundTransparency = alpha,
+do
+    local rotFrame = mk("Frame", {
+        Size = UDim2.new(1, 0, 1, 0),
+        BackgroundColor3 = Color3.fromRGB(150, 150, 170),
+        BackgroundTransparency = 0,
         BorderSizePixel = 0,
         ZIndex = 1,
     }, main)
-    mk("UICorner", { CornerRadius = UDim.new(1, 0) }, blob)
-    mk("UIGradient", {
-        Type = Enum.GradientType.Radial,
-        Color = ColorSequence.new(color:Lerp(Color3.fromRGB(255, 210, 170), 0.18), color),
+    round(rotFrame, 14)
+    local rotGrad = mk("UIGradient", {
+        Rotation = 0,
         Transparency = NumberSequence.new({
-            NumberSequenceKeypoint.new(0, 0.18),
-            NumberSequenceKeypoint.new(0.55, 0.48),
-            NumberSequenceKeypoint.new(1, 1),
+            NumberSequenceKeypoint.new(0.00, 0.93),
+            NumberSequenceKeypoint.new(0.30, 0.99),
+            NumberSequenceKeypoint.new(0.50, 0.88),
+            NumberSequenceKeypoint.new(0.70, 0.99),
+            NumberSequenceKeypoint.new(1.00, 0.93),
         }),
-    }, blob)
-
-    local drift = TweenService:Create(blob,
-        TweenInfo.new(duration, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut, -1, true),
-        { Position = endPos, Size = UDim2.fromOffset(size * 1.12, size * 1.12) })
-    drift:Play()
+    }, rotFrame)
+    pcall(function()
+        TweenService:Create(rotGrad,
+            TweenInfo.new(30, Enum.EasingStyle.Linear, Enum.EasingDirection.InOut, -1, false),
+            { Rotation = 360 }):Play()
+    end)
 end
 
-addLavaBlob(Color3.fromRGB(190, 72, 48), 210,
-    UDim2.new(0.33, 0, 0.30, 0), UDim2.new(0.42, 0, 0.45, 0), 8, 0.34)
-addLavaBlob(Color3.fromRGB(130, 66, 132), 230,
-    UDim2.new(0.65, 0, 0.35, 0), UDim2.new(0.58, 0, 0.49, 0), 10, 0.38)
-addLavaBlob(Color3.fromRGB(210, 115, 56), 185,
-    UDim2.new(0.48, 0, 0.76, 0), UDim2.new(0.36, 0, 0.69, 0), 7, 0.46)
+do
+    local sweep = mk("Frame", {
+        Size = UDim2.new(0.45, 0, 2.4, 0),
+        Position = UDim2.new(-0.6, 0, -0.7, 0),
+        BackgroundColor3 = Color3.fromRGB(180, 180, 200),
+        BackgroundTransparency = 0.86,
+        Rotation = -24,
+        BorderSizePixel = 0,
+        ZIndex = 1,
+    }, main)
+    mk("UIGradient", {
+        Transparency = NumberSequence.new({
+            NumberSequenceKeypoint.new(0.0, 1.0),
+            NumberSequenceKeypoint.new(0.5, 0.82),
+            NumberSequenceKeypoint.new(1.0, 1.0),
+        }),
+    }, sweep)
+    pcall(function()
+        TweenService:Create(sweep,
+            TweenInfo.new(8, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut, -1, true),
+            { Position = UDim2.new(1.15, 0, -0.7, 0) }):Play()
+    end)
+end
 
+for i = -3, 14 do
+    local trans = 0.93 + (i % 3) * 0.008
+    mk("Frame", {
+        Size = UDim2.new(1.8, 0, 0, 1),
+        Position = UDim2.new(-0.35, 0, i * 0.07, 0),
+        BackgroundColor3 = Color3.fromRGB(150, 150, 160),
+        BackgroundTransparency = trans,
+        BorderSizePixel = 0,
+        Rotation = -24,
+        ZIndex = 1,
+    }, main)
+end
+
+local function addVignette(rot)
+    local v = mk("Frame", {
+        Size = UDim2.new(1, 0, 1, 0),
+        BackgroundColor3 = Color3.fromRGB(0, 0, 0),
+        BorderSizePixel = 0,
+        ZIndex = 1,
+    }, main)
+    mk("UIGradient", {
+        Rotation = rot,
+        Transparency = NumberSequence.new({
+            NumberSequenceKeypoint.new(0.0, 0.45),
+            NumberSequenceKeypoint.new(0.3, 0.92),
+            NumberSequenceKeypoint.new(0.7, 0.92),
+            NumberSequenceKeypoint.new(1.0, 0.45),
+        }),
+    }, v)
+    round(v, 14)
+end
+addVignette(0)
+addVignette(90)
+
+task.wait(0)
+
+-- ==================== TOP BAR ====================
 local top = mk("Frame", {
     Size = UDim2.new(1, 0, 0, 54),
     BackgroundTransparency = 1,
@@ -981,22 +1149,36 @@ local top = mk("Frame", {
     ZIndex = 3,
 }, main)
 
--- Simple, readable title.
 local titleLbl = mk("TextLabel", {
     Size = UDim2.new(1, -90, 0, 34),
-    Position = UDim2.fromOffset(16, 0),
+    Position = UDim2.fromOffset(14, 0),
     BackgroundTransparency = 1,
-    Text = "AsterX",
-    Font = Enum.Font.GothamBold,
-    TextSize = 25,
+    Text = "A S T E R X",
+    Font = Enum.Font.Jura,
+    TextSize = 32,
     TextColor3 = Color3.fromRGB(240, 240, 245),
     TextXAlignment = Enum.TextXAlignment.Left,
     TextYAlignment = Enum.TextYAlignment.Center,
     ZIndex = 4,
 }, top)
+mk("UIGradient", {
+    Rotation = 90,
+    Color = ColorSequence.new({
+        ColorSequenceKeypoint.new(0.00, Color3.fromRGB(255, 255, 255)),
+        ColorSequenceKeypoint.new(0.30, Color3.fromRGB(200, 200, 210)),
+        ColorSequenceKeypoint.new(0.50, Color3.fromRGB(70, 70, 80)),
+        ColorSequenceKeypoint.new(0.55, Color3.fromRGB(120, 120, 130)),
+        ColorSequenceKeypoint.new(0.75, Color3.fromRGB(200, 200, 210)),
+        ColorSequenceKeypoint.new(1.00, Color3.fromRGB(245, 245, 250)),
+    }),
+}, titleLbl)
+mk("UIStroke", {
+    Color = Color3.fromRGB(0, 0, 0),
+    Thickness = 1.5,
+    ApplyStrokeMode = Enum.ApplyStrokeMode.Contextual,
+}, titleLbl)
 
--- Subtitle: monospace tech ("//" = comentário de código)
-lbl(top, "// B O U N D A R Y   E D I T I O N   v 3",
+lbl(top, "// B O U N D A R Y   E D I T I O N   v 4.2",
     UDim2.new(1, -90, 0, 14), UDim2.fromOffset(18, 34), 9, COLORS.muted, true)
 
 local closeB = btn(top, "×", UDim2.fromOffset(30, 28), UDim2.new(1, -42, 0, 12))
@@ -1004,14 +1186,16 @@ closeB.TextSize = 18
 closeB.MouseButton1Click:Connect(function()
     if statsDirty then pcall(saveStats) end
     gui.Enabled = false
-    toast("GUI oculta — " .. tostring(CONFIG.KEYBIND.Name) .. " reabre", COLORS.muted)
+    toast("GUI hidden — " .. tostring(CONFIG.KEYBIND.Name) .. " reopens", COLORS.muted)
 end)
 mk("Frame", {
     Size = UDim2.new(1, -28, 0, 1), Position = UDim2.fromOffset(14, 54),
     BackgroundColor3 = COLORS.purpleD, BorderSizePixel = 0,
 }, main)
 
--- Abas
+task.wait(0)
+
+-- ==================== TABS ====================
 local tabBar = mk("Frame", {
     Size = UDim2.new(1, -28, 0, 32), Position = UDim2.fromOffset(14, 64),
     BackgroundTransparency = 1, Active = false, ZIndex = 2,
@@ -1041,7 +1225,9 @@ for i, name in ipairs(TABS) do
     b.MouseButton1Click:Connect(function() showPage(name) end)
 end
 
--- Checkbox helper
+task.wait(0)
+
+-- ==================== CHECKBOX HELPER ====================
 local function checkboxRow(parent, y, title, getVal, setVal)
     local row = mk("TextButton", {
         Size = UDim2.new(1, 0, 0, 26),
@@ -1073,15 +1259,15 @@ local function checkboxRow(parent, y, title, getVal, setVal)
     return render
 end
 
--- ===== Farm =====
+-- ==================== FARM PAGE ====================
 lbl(pageFarm, "MODE PRESETS", UDim2.new(1, 0, 0, 16), UDim2.fromOffset(2, 0), 10, COLORS.muted, true)
 local modeRow = mk("Frame", {
     Size = UDim2.new(1, 0, 0, 30), Position = UDim2.fromOffset(0, 18), BackgroundTransparency = 1, Active = false,
 }, pageFarm)
 local function selectMode(name, cap)
     CONFIG.MAX_COINS = cap
-    state.status = string.format("Modo %s (%d moedas)", name, cap)
-    toast(string.format("Limite: %d moedas", cap), COLORS.purple)
+    state.status = string.format("Mode %s (%d coins)", name, cap)
+    toast(string.format("Limit: %d coins", cap), COLORS.purple)
 end
 local m1 = btn(modeRow, "Ordinary 40", UDim2.new(1/3, -4, 1, 0), UDim2.new(0, 0, 0, 0))
 local m2 = btn(modeRow, "Elite 50", UDim2.new(1/3, -4, 1, 0), UDim2.new(1/3, 2, 0, 0))
@@ -1133,28 +1319,29 @@ local statResets = statBox(86,  "RESETS")
 local statSpeed  = statBox(172, "SPEED")
 local statKnife  = statBox(258, "KNIFE")
 
--- Checkboxes
-local autoResetRender = checkboxRow(pageFarm, 252, "Auto Reset ao encher bolsa",
+checkboxRow(pageFarm, 252, "Auto Reset when bag is full",
     function() return CONFIG.AUTO_RESET end,
     function(v)
         CONFIG.AUTO_RESET = v
-        toast("Auto Reset: " .. (v and "LIGADO" or "DESLIGADO"), v and COLORS.green or COLORS.amber)
+        toast("Auto Reset: " .. (v and "ON" or "OFF"), v and COLORS.green or COLORS.amber)
     end)
 
-local knifeEnabledRender = checkboxRow(pageFarm, 278, "Auto Knife Farm",
+checkboxRow(pageFarm, 278, "Kill Competition",
     function() return CONFIG.KNIFE_ENABLED end,
     function(v)
         CONFIG.KNIFE_ENABLED = v
-        toast("Knife: " .. (v and "LIGADO" or "DESLIGADO"), v and COLORS.green or COLORS.amber)
+        toast("Kill Competition: " .. (v and "ON" or "OFF"), v and COLORS.green or COLORS.amber)
     end)
 
 local tip = lbl(pageFarm,
-    "Movimento elaborado (Sine + jitter + variação). Distância validada antes do toque. Knife: equipa + Activate() respeitando cooldown. Ajuste na aba Calibration.",
+    "Elaborate movement (Sine + jitter + variation). Distance validated before touch. Kill Competition: equips + Activate() with 0.85s cooldown, preserving the last alive target. Adjust in the Calibration tab.",
     UDim2.new(1, -4, 0, 46), UDim2.fromOffset(2, 306), 10, COLORS.muted, false)
 tip.TextWrapped = true
 tip.TextYAlignment = Enum.TextYAlignment.Top
 
--- ===== Calibration =====
+task.wait(0)
+
+-- ==================== CALIBRATION PAGE ====================
 local function rowControl(parent, y, title, hint, min, max, step, getVal, setVal)
     lbl(parent, title, UDim2.new(1, 0, 0, 15), UDim2.fromOffset(2, y), 11, COLORS.white, true)
     lbl(parent, hint, UDim2.new(1, 0, 0, 12), UDim2.fromOffset(2, y + 15), 9, COLORS.muted, false)
@@ -1179,16 +1366,16 @@ local function rowControl(parent, y, title, hint, min, max, step, getVal, setVal
     return box, apply
 end
 
-rowControl(pageCal, 0, "BASE SPEED", "Fronteira comum: 50-60 studs/s", 8, 120, 2,
+rowControl(pageCal, 0, "BASE SPEED", "Common boundary: 50-60 studs/s", 8, 120, 2,
     function() return CONFIG.BASE_SPEED end,
     function(v) CONFIG.BASE_SPEED = v end)
-rowControl(pageCal, 68, "TOUCH RADIUS", "Limite comum de toque: 8.0 studs", 4, 20, 0.5,
+rowControl(pageCal, 68, "TOUCH RADIUS", "Common touch limit: 8.0 studs", 4, 20, 0.5,
     function() return CONFIG.TOUCH_RADIUS end,
     function(v) CONFIG.TOUCH_RADIUS = v end)
-rowControl(pageCal, 136, "DEST JITTER", "Desvio do destino (studs)", 0, 8, 0.5,
+rowControl(pageCal, 136, "DEST JITTER", "Destination jitter (studs)", 0, 8, 0.5,
     function() return CONFIG.JITTER end,
     function(v) CONFIG.JITTER = v end)
-rowControl(pageCal, 204, "POST-COIN DELAY", "Pausa após coleta (s)", 0.05, 1.0, 0.05,
+rowControl(pageCal, 204, "POST-COIN DELAY", "Delay after collection (s)", 0.05, 1.0, 0.05,
     function() return CONFIG.POST_DELAY end,
     function(v) CONFIG.POST_DELAY = v end)
 
@@ -1206,27 +1393,31 @@ saveCal.MouseButton1Click:Connect(function()
         KNIFE_RANGE          = CONFIG.KNIFE_RANGE,
         KNIFE_APPROACH_SPEED = CONFIG.KNIFE_APPROACH_SPEED,
         KNIFE_TARGET_RADIUS  = CONFIG.KNIFE_TARGET_RADIUS,
+        KILL_CONFIRM_TIMEOUT = CONFIG.KILL_CONFIRM_TIMEOUT,
+        RECENT_KILL_GRACE    = CONFIG.RECENT_KILL_GRACE,
     }
     if type(getgenv) == "function" then
         pcall(function() getgenv().VOID_HUB_CONFIG = payload end)
     end
     local ok = writeJson(CONFIG_FILE, payload)
     if ok then
-        toast("Configuracoes salvas em disco", COLORS.green)
+        toast("Config saved to disk", COLORS.green)
     else
-        toast("writefile indisponivel — so nesta sessao", COLORS.amber)
+        toast("writefile unavailable — this session only", COLORS.amber)
     end
 end)
 
--- ===== About =====
-lbl(pageAbout, "ASTERX // v3", UDim2.new(1, 0, 0, 28), UDim2.fromOffset(2, 4), 19, COLORS.purple, true)
+task.wait(0)
+
+-- ==================== ABOUT PAGE ====================
+lbl(pageAbout, "ASTERX // v4.2", UDim2.new(1, 0, 0, 28), UDim2.fromOffset(2, 4), 19, COLORS.purple, true)
 local aboutTxt = lbl(pageAbout,
-    "ASTERX — Boundary Edition v3\n\n• Movimento elaborado (Tween Sine InOut + variação + jitter)\n• Toque com validação de distância real\n• Auto Knife Farm: equipa + Tool:Activate() com cooldown 0.85s\n• Persistência em disco (config + coins/resets/knifeHits)\n• Sem PlatformStand persistente\n• Limpeza em Died/CharacterRemoving\n\nKeybind: INSERT (toggle).\nUse Calibration para testar a fronteira do detector.",
-    UDim2.new(1, -4, 0, 240), UDim2.fromOffset(2, 38), 11, COLORS.muted, false)
+    "ASTERX — Boundary Edition v4.2\n\n• Elaborate movement (Sine InOut Tween + variation + jitter)\n• Touch with real distance validation\n• Kill Competition: preserves last alive target, +1 per kill confirmed via HP poll\n• Disk persistence (config + coins/resets/knifeHits)\n• Animated procedural background (rotation + light sweep)\n• No persistent PlatformStand\n• Cleanup on Died/CharacterRemoving\n\nKeybind: INSERT (toggle).\nUse Calibration to test the detector boundary.",
+    UDim2.new(1, -4, 0, 260), UDim2.fromOffset(2, 38), 11, COLORS.muted, false)
 aboutTxt.TextWrapped = true
 aboutTxt.TextYAlignment = Enum.TextYAlignment.Top
 
--- Arrastar
+-- Drag
 local function makeDrag(frame, handle)
     local dragging, dragInput, startPos, startFramePos
     handle.InputBegan:Connect(function(input)
@@ -1256,9 +1447,9 @@ makeDrag(main, top)
 
 startBtn.MouseButton1Click:Connect(function()
     if state.running then
-        stopFarm(); toast("Farm parado", COLORS.amber)
+        stopFarm(); toast("Farm stopped", COLORS.amber)
     else
-        startFarm(); toast("Farm iniciado (ASTERX v3)", COLORS.green)
+        startFarm(); toast("Farm started (ASTERX v4.2)", COLORS.green)
     end
 end)
 
@@ -1270,7 +1461,7 @@ UserInputService.InputBegan:Connect(function(input, processed)
     end
 end)
 
--- Loop de update da UI
+-- UI update loop
 local uiAlive = true
 gui.Destroying:Connect(function() uiAlive = false end)
 task.spawn(function()
@@ -1300,7 +1491,7 @@ task.spawn(function()
     end
 end)
 
--- Auto-save de stats a cada 3s (se houver mudança pendente)
+-- Auto-save
 task.spawn(function()
     while gui.Parent do
         task.wait(3)
@@ -1309,7 +1500,7 @@ task.spawn(function()
 end)
 
 showPage("Farm")
-toast("ASTERX carregado (v3)", COLORS.purple)
+toast("ASTERX loaded (v4.2)", COLORS.purple)
 
 local handle = {
     start = startFarm, stop = stopFarm,
@@ -1322,6 +1513,6 @@ local handle = {
 ENV.ASTERX = handle
 ENV.VOID_HUB = handle
 
-print(string.format("[ASTERX] Loaded v3 | BASE_SPEED=%d | RADIUS=%.1f | JITTER=%.1f | AUTO_RESET=%s | KNIFE=%s",
+print(string.format("[ASTERX] Loaded v4.2 | BASE_SPEED=%d | RADIUS=%.1f | JITTER=%.1f | AUTO_RESET=%s | KNIFE=%s",
     CONFIG.BASE_SPEED, CONFIG.TOUCH_RADIUS, CONFIG.JITTER,
     tostring(CONFIG.AUTO_RESET), tostring(CONFIG.KNIFE_ENABLED)))
