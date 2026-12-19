@@ -1,14 +1,26 @@
 --[[
-    VOID HUB | LAB / BOUNDARY EDITION — v2
-    Correções:
+    VOID HUB | LAB / BOUNDARY EDITION — v3
+    Correções v2 (mantidas):
       1. BUG do voo: findActiveMapAndContainer() retorna map, não container.
          Adicionado findCoinContainer() e usado no lugar correto.
       2. Checkbox "Auto Reset ao encher bolsa" na aba Farm.
-         Ligado: reseta personagem ao atingir MAX_COINS.
-         Desligado: para o farm no limite.
+    Correções v3:
+      1. Reset com timeout (sem deadlock em state.busy) e cleanup garantido.
+      2. Bolsa sincronizada com UI/remote sem ghost reset; coleta só confirma
+         com incremento real (moeda sumida não conta como sucesso).
+      3. Rodada detectada por estrutura (Spawns/CoinContainer), não por moedas
+         vivas; contador não é zerado por instante sem moedas.
+      4. Aproximação em saltos para moedas além de MAX_TP_DIST (sem stall).
+      5. Colisão original guardada/restaurada (sem forçar CanCollide=true).
+      6. Conexões rastreadas e desconectadas no stop (sem vazar entre recargas).
+      7. Hub antigo só é parado/destruído depois do novo carregado.
+      8. Config validada por faixa; SAVE CONFIG salva todas as chaves.
+      9. Preset Custom editável (MAX COINS na aba Calibration); toasts sem
+         sobreposição e largura por caractere UTF-8.
+      10. Voo não deita o personagem (yaw only); preflight de firetouchinterest.
 ]]
 
---// Cleanup
+--// Ambiente e hub antigo (parado/destruido apenas no final, apos o novo carregar)
 local function getEnv()
     if type(getgenv) == "function" then
         local ok, env = pcall(getgenv)
@@ -17,13 +29,20 @@ local function getEnv()
     return _G
 end
 local ENV = getEnv()
-if type(ENV.VOID_HUB) == "table" and type(ENV.VOID_HUB.stop) == "function" then
-    pcall(ENV.VOID_HUB.stop)
+local oldHub = ENV.VOID_HUB
+local oldGui = ENV._VOID_HUB_GUI
+local oldToast = ENV._VOID_HUB_TOAST
+
+local TRACKED = {}
+local function trackConn(c)
+    if c then TRACKED[#TRACKED + 1] = c end
+    return c
 end
-for _, k in ipairs({"_VOID_HUB_GUI", "_VOID_HUB_TOAST"}) do
-    local old = ENV[k]
-    if old then pcall(function() old:Destroy() end) end
-    ENV[k] = nil
+local function disconnectAllTracked()
+    for i = #TRACKED, 1, -1 do
+        pcall(function() TRACKED[i]:Disconnect() end)
+    end
+    TRACKED = {}
 end
 
 --// Services
@@ -54,19 +73,43 @@ local DEFAULTS = {
     KEYBIND      = Enum.KeyCode.RightShift,
 }
 
+local RANGES = {
+    BASE_SPEED   = { 1, 120 },
+    SPEED_VAR    = { 0, 0.9 },
+    TOUCH_RADIUS = { 1, 30 },
+    JITTER       = { 0, 10 },
+    LIFT         = { -10, 10 },
+    MAX_TP_DIST  = { 10, 1000 },
+    POST_DELAY   = { 0, 5 },
+    LOOP_DELAY   = { 0, 2 },
+    MAX_COINS    = { 1, 999 },
+}
+local INTEGER_KEYS = { MAX_COINS = true }
+
 local CONFIG = {}
 for k, v in pairs(DEFAULTS) do CONFIG[k] = v end
 if type(ENV.VOID_HUB_CONFIG) == "table" then
     for k, v in pairs(ENV.VOID_HUB_CONFIG) do
         if DEFAULTS[k] ~= nil and type(v) == type(DEFAULTS[k]) then
+            local r = RANGES[k]
+            if r and type(v) == "number" and not math.isfinite(v) then
+                v = DEFAULTS[k]
+            end
+            if type(v) == "number" and r then
+                v = math.clamp(v, r[1], r[2])
+                if INTEGER_KEYS[k] then v = math.floor(v) end
+            end
+            if k == "KEYBIND" and (typeof(v) ~= "EnumItem" or v.EnumType ~= Enum.KeyCode) then
+                v = DEFAULTS.KEYBIND
+            end
             CONFIG[k] = v
         end
     end
 end
 
 local state = {
-    running = false, busy = false, status = "Idle",
-    bag = 0, localBag = 0, hasBagUI = false,
+    running = false, busy = false, status = "Idle", stopReason = nil,
+    bag = 0, localBag = 0, hasBagUI = false, uiSyncWindow = 0,
     floatPart = nil, floatSync = nil, floatActive = false,
     activeTween = nil, cooldown = {}, currentContainer = nil,
     lastReset = 0, stats = { coins = 0, resets = 0 },
@@ -112,7 +155,7 @@ end
 local function getLiveCoins(container)
     local r = {}
     if not container or not container.Parent then return r end
-    for _, o in ipairs(container:GetChildren()) do
+    for _, o in ipairs(container:GetDescendants()) do
         if isLiveCoin(o) then r[#r + 1] = o end
     end
     return r
@@ -132,7 +175,7 @@ local function findActiveMapAndContainer()
             end
         end
     end
-    if #bestCoins == 0 then return nil, nil, {} end
+    -- v3: retorna o container mesmo sem moedas vivas; "em rodada" e estrutural
     return bestMap, bestContainer, bestCoins
 end
 
@@ -165,57 +208,141 @@ local function pickCoin(origin, maxDist)
 end
 
 --// Bag
-local function readBagFromUI()
+local bagLabel = nil
+local bagScanAt = 0
+local function findBagLabel()
+    bagLabel = nil
     local gui = PlayerGui:FindFirstChild("MainGUI")
-    if not gui then return nil end
-    local best
+    if not gui then return end
+    bagScanAt = os.clock()
+    local candidates = {}
     for _, o in ipairs(gui:GetDescendants()) do
-        if o:IsA("TextLabel") or o:IsA("TextBox") then
-            local txt = tostring(o.Text or "")
-            local v = tonumber(txt:match("(%d+)%s*/"))
-                or tonumber(txt:match("^%s*(%d+)%s*$"))
-            if v and v >= 0 and v <= CONFIG.MAX_COINS + 10 then
-                local p = o.Parent
-                for _ = 1, 7 do
-                    if not p then break end
-                    local n = string.lower(p.Name)
-                    if n:find("coin", 1, true) or n:find("bag", 1, true) then
-                        if not best or v > best then best = v end
-                        break
-                    end
-                    p = p.Parent
+        if (o:IsA("TextLabel") or o:IsA("TextBox")) and type(o.Text) == "string" then
+            local p = o.Parent
+            for _ = 1, 7 do
+                if not p then break end
+                local n = string.lower(p.Name)
+                if n:find("coin", 1, true) or n:find("bag", 1, true) then
+                    candidates[#candidates + 1] = o
+                    break
                 end
+                p = p.Parent
             end
         end
     end
-    return best
+    local function bestBy(parse)
+        local bestV, bestO = nil, nil
+        for _, o in ipairs(candidates) do
+            local v = parse(o.Text)
+            if v and (bestV == nil or v > bestV) then
+                bestV, bestO = v, o
+            end
+        end
+        return bestO
+    end
+    -- v3: label validado e com cache; rescan apenas quando o label some
+    bagLabel = bestBy(function(t)
+        local cur = t:match("^%s*(%d+)%s*[/ ]%s*%d+")
+        return cur and tonumber(cur) or nil
+    end)
+        or bestBy(function(t)
+            local cur = t:match("(%d+)%s*/%s*%d+")
+            return cur and tonumber(cur) or nil
+        end)
+    if not bagLabel then
+        bagLabel = bestBy(function(t)
+            local v = tonumber(t:match("^%s*(%d+)$"))
+            if v and v >= 0 and v <= CONFIG.MAX_COINS + 10 then return v end
+            return nil
+        end)
+    end
+end
+
+local function readBagFromUI()
+    if not bagLabel or not bagLabel.Parent or not bagLabel:IsDescendantOf(PlayerGui) then
+        local now = os.clock()
+        if now - bagScanAt >= 2 then
+            findBagLabel()
+        end
+        if not bagLabel or not bagLabel.Parent then return nil end
+    end
+    local txt = tostring(bagLabel.Text or "")
+    local m = txt:match("^%s*(%d+)%s*[/ ]%s*%d+") or txt:match("(%d+)%s*/%s*%d+")
+    local v = (m and tonumber(m)) or tonumber(txt:match("^%s*(%d+)$"))
+    if not v or v < 0 or v > CONFIG.MAX_COINS + 10 then
+        bagLabel = nil
+        return nil
+    end
+    return v
 end
 
 local coinRemoteConn
-local function bindCoinRemote()
-    if coinRemoteConn then pcall(function() coinRemoteConn:Disconnect() end); coinRemoteConn = nil end
+local function toNum(v)
+    if type(v) == "number" then return v end
+    if type(v) == "string" then return tonumber(v) end
+    return nil
+end
+local function findCoinRemote()
+    local rs = ReplicatedStorage
+    local remotes = rs:FindFirstChild("Remotes")
+    local gameplay = remotes and remotes:FindFirstChild("Gameplay")
+    local remote = gameplay and gameplay:FindFirstChild("CoinCollected")
+    if remote and remote:IsA("RemoteEvent") then return remote end
+    for _, o in ipairs(rs:GetDescendants()) do
+        if o:IsA("RemoteEvent") and o.Name == "CoinCollected" then
+            return o
+        end
+    end
+    return nil
+end
+local function disconnectCoinRemote()
+    if coinRemoteConn then pcall(function() coinRemoteConn:Disconnect() end) end
+    coinRemoteConn = nil
+end
+-- v3: argumento pode ser total acumulado OU incremento; heuristic cobre os dois
+local function bindCoinRemote(attempt)
+    attempt = attempt or 0
+    disconnectCoinRemote()
     pcall(function()
-        local rs = ReplicatedStorage or game:GetService("ReplicatedStorage")
-        local remotes = rs:FindFirstChild("Remotes")
-        local gameplay = remotes and remotes:FindFirstChild("Gameplay")
-        local remote = gameplay and gameplay:FindFirstChild("CoinCollected")
-        if remote and remote:IsA("RemoteEvent") then
+        local remote = findCoinRemote()
+        if remote then
             coinRemoteConn = remote.OnClientEvent:Connect(function(a, b)
-                local amount = tonumber(b) or tonumber(a)
-                if amount then
-                    state.hasBagUI = true
-                    state.bag = math.max(state.bag, amount)
+                local amount = toNum(b) or toNum(a)
+                if amount and amount > 0 then
+                    if amount > state.localBag then
+                        state.localBag = amount
+                    else
+                        state.localBag = state.localBag + amount
+                    end
                 end
+            end)
+        elseif state.running and attempt < 3 then
+            task.delay(2, function()
+                if state.running and not coinRemoteConn then bindCoinRemote(attempt + 1) end
             end)
         end
     end)
 end
 
+local uiStaleCount = 0
 local function refreshBag()
     local ui = readBagFromUI()
     if ui ~= nil then
-        state.hasBagUI = true
-        if ui > state.bag then state.bag = ui end
+        uiStaleCount = 0
+        if not state.hasBagUI then
+            state.hasBagUI = true
+            state.bag = ui
+        elseif ui >= state.bag or os.clock() < state.uiSyncWindow then
+            -- v3: monotônica fora da janela; na janela pós-reset/mapa novo aceita decréscimo
+            state.bag = ui
+        end
+    else
+        uiStaleCount += 1
+        if state.hasBagUI and uiStaleCount >= 30 then
+            state.hasBagUI = false
+            state.bag = 0
+            state.status = "UI de bolsa perdida; usando remote"
+        end
     end
 end
 
@@ -225,10 +352,29 @@ local function currentBag()
 end
 
 --// Voo
+local collisionSaves
+-- v3: guarda o CanCollide original de cada parte e restaura exatamente esse valor
 local function setCollision(enabled)
-    local c = getChar(); if not c then return end
-    for _, part in ipairs(c:GetDescendants()) do
-        if part:IsA("BasePart") then pcall(function() part.CanCollide = not enabled end) end
+    local c = getChar()
+    if not c then return end
+    if enabled then
+        if not collisionSaves then collisionSaves = {} end
+        for _, part in ipairs(c:GetDescendants()) do
+            if part:IsA("BasePart") and not collisionSaves[part] then
+                local ok, orig = pcall(function() return part.CanCollide end)
+                if ok then
+                    collisionSaves[part] = orig
+                    pcall(function() part.CanCollide = false end)
+                end
+            end
+        end
+    elseif collisionSaves then
+        for part, orig in pairs(collisionSaves) do
+            pcall(function()
+                if part and part.Parent then part.CanCollide = orig end
+            end)
+        end
+        collisionSaves = nil
     end
 end
 
@@ -275,7 +421,8 @@ local function syncCharacterToFloat()
             local look = cam.CFrame.LookVector
             yaw = math.atan2(-look.X, -look.Z)
         end
-        local dest = CFrame.new(fp.Position) * CFrame.Angles(math.pi / 2, yaw, 0)
+        -- v3: yaw apenas, sem deitar o personagem em 90 graus
+        local dest = CFrame.new(fp.Position) * CFrame.Angles(0, yaw, 0)
         if not root.Parent or not root:IsDescendantOf(workspace) then return end
         root.CFrame = dest
         if root.Parent and root:IsDescendantOf(workspace) then
@@ -288,8 +435,12 @@ end
 local function startFlight()
     if state.floatActive and state.floatPart and state.floatPart.Parent then return true end
     if not getRoot() then return false end
+    collisionSaves = {}
     state.floatActive = false
-    if not createFloatPart() then return false end
+    if not createFloatPart() then
+        collisionSaves = nil
+        return false
+    end
     state.floatActive = true
     setCollision(true)
     local h = getHumanoid()
@@ -390,26 +541,86 @@ local function flyToCoinElaborate(coin, container)
 
     local t0 = os.clock()
     local confirmed = false
-    while state.running and os.clock() - t0 < 0.65 do
+    -- v3: se nao ha UI de bolsa nem remote, a unica evidencia e o sumico da moeda
+    local canVerify = state.hasBagUI or coinRemoteConn ~= nil
+    while state.running and state.floatActive and fp.Parent and os.clock() - t0 < 0.65 do
         refreshBag()
-        if currentBag() > beforeBag or not isLiveCoin(coin) then
-            confirmed = true; break
+        if currentBag() > beforeBag then
+            confirmed = true
+            break
+        end
+        if not isLiveCoin(coin) then
+            if not canVerify then confirmed = true end
+            break
         end
         task.wait(0.04)
     end
 
     if not confirmed then
-        state.cooldown[coin] = os.clock() + 1.5
-        state.status = "Moeda sem confirmacao"
+        if isLiveCoin(coin) then
+            state.cooldown[coin] = os.clock() + 1.5
+            state.status = "Moeda sem confirmacao"
+        else
+            state.status = "Moeda sumiu antes da coleta"
+        end
     else
         state.cooldown[coin] = nil
         state.stats.coins += 1
-        if not state.hasBagUI then state.localBag += 1 end
-        state.status = "Moeda confirmada"
+        if not state.hasBagUI and state.localBag <= beforeBag then
+            state.localBag = beforeBag + 1
+        end
+        state.status = canVerify and "Moeda confirmada" or "Coletada (sem verificacao)"
     end
 
-    task.wait(CONFIG.POST_DELAY * (0.85 + math.random() * 0.3))
+    task.wait(math.max(0, CONFIG.POST_DELAY) * (0.85 + math.random() * 0.3))
     return confirmed
+end
+
+-- v3: moeda fora de MAX_TP_DIST -> aproxima em salto (sem toque) para evitar stall
+local function flyToCoinStep(coin, container)
+    local root = getRoot()
+    local fp = state.floatPart
+    if not root or not root.Parent or not fp or not fp.Parent then return false end
+    if not isLiveCoin(coin) then return false end
+    if findCoinContainer() ~= container then return false end
+    local okP, coinPos = pcall(function() return coin.Position end)
+    if not okP or not isLiveCoin(coin) then return false end
+    local dir = coinPos - fp.Position
+    local dist = dir.Magnitude
+    if dist < 24 then
+        return flyToCoinElaborate(coin, container)
+    end
+    local hopDist = math.min(CONFIG.MAX_TP_DIST, dist)
+    local destination = fp.Position + dir * (hopDist / dist) + Vector3.new(0, CONFIG.LIFT, 0)
+    local factor = 1.0 - (math.random() * CONFIG.SPEED_VAR)
+    local speed = math.max(8, CONFIG.BASE_SPEED * factor)
+    local duration = math.max(0.1, (destination - fp.Position).Magnitude / speed)
+    local okT, tween = pcall(function()
+        return TweenService:Create(fp, TweenInfo.new(duration, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut), {
+            CFrame = CFrame.new(destination),
+        })
+    end)
+    if not okT or not tween then return false end
+    state.activeTween = tween
+    if not pcall(function() tween:Play() end) then state.activeTween = nil; return false end
+    while state.running and state.floatActive and fp.Parent and isLiveCoin(coin)
+        and findCoinContainer() == container do
+        local okS, ps = pcall(function() return tween.PlaybackState end)
+        if not okS or ps ~= Enum.PlaybackState.Playing then break end
+        task.wait(0.025)
+    end
+    local shouldContinue = state.running and state.floatActive and fp.Parent
+        and isLiveCoin(coin) and findCoinContainer() == container
+    local okS2, ps2 = pcall(function() return tween.PlaybackState end)
+    if okS2 and ps2 == Enum.PlaybackState.Playing and not shouldContinue then
+        pcall(function() tween:Cancel() end)
+        pcall(function() RunService.Heartbeat:Wait() end)
+    end
+    if state.activeTween == tween then state.activeTween = nil end
+    if not shouldContinue then return false end
+    syncCharacterToFloat()
+    task.wait(math.max(0, CONFIG.POST_DELAY) * 0.5)
+    return true
 end
 
 --// Reset
@@ -421,19 +632,33 @@ local function handleFullBag()
     task.wait(0.4)
     local h = getHumanoid()
     if h and h.Health > 0 then pcall(function() h.Health = 0 end) end
-    local ok = pcall(function() LocalPlayer.CharacterAdded:Wait() end)
-    if ok and state.running then
+    local charAdded = LocalPlayer.CharacterAdded:Wait(8)
+    if charAdded and state.running then
         task.wait(1.2)
         state.bag = 0
         state.localBag = 0
         state.cooldown = {}
+        state.uiSyncWindow = os.clock() + 8
         state.stats.resets += 1
         state.status = "Respawn concluido"
+    else
+        state.stopReason = "Timeout de respawn"
+        state.running = false
     end
 end
 
 --// Loop
+local function pruneCooldown()
+    local now = os.clock()
+    for k, exp in pairs(state.cooldown) do
+        if type(exp) == "number" and exp <= now then
+            state.cooldown[k] = nil
+        end
+    end
+end
+
 local function farmStep()
+    pruneCooldown()
     local root = getRoot()
     if not root or not root.Parent or not root:IsDescendantOf(workspace) then
         state.status = "Aguardando personagem"
@@ -444,16 +669,18 @@ local function farmStep()
     if not active then
         state.status = "Aguardando rodada"
         if state.floatActive then stopFlight() end
-        state.currentContainer = nil
-        state.cooldown = {}
-        state.bag = 0
-        state.localBag = 0
+        if state.currentContainer then
+            state.currentContainer = nil
+            state.cooldown = {}
+        end
         task.wait(0.25)
         return
     end
     if state.currentContainer ~= container then
         state.currentContainer = container
         state.cooldown = {}
+        state.localBag = 0
+        state.uiSyncWindow = os.clock() + 8
         state.status = "Novo mapa"
     end
     refreshBag()
@@ -461,8 +688,8 @@ local function farmStep()
         if CONFIG.AUTO_RESET then
             handleFullBag()
         else
+            state.stopReason = "Limite (Auto Reset OFF)"
             state.running = false
-            state.status = "Limite (Auto Reset OFF)"
         end
         return
     end
@@ -472,75 +699,140 @@ local function farmStep()
         return
     end
     local fp = state.floatPart
-    if not fp or not fp.Parent then stopFlight(); startFlight(); return end
+    if not fp or not fp.Parent then
+        stopFlight()
+        startFlight()
+        return
+    end
 
     local coin, dist, selected = pickCoin(fp.Position, CONFIG.MAX_TP_DIST)
+    local far = false
     if not coin then
-        state.status = "Nenhuma moeda no alcance"
+        coin, dist, selected = pickCoin(fp.Position, math.huge)
+        far = true
+    end
+    if not coin then
+        state.status = "Nenhuma moeda na rodada"
         task.wait(0.12)
         return
     end
     state.status = string.format("Indo ate moeda (%.0f studs)", dist or 0)
-    flyToCoinElaborate(coin, selected)
+    if far then
+        flyToCoinStep(coin, selected)
+    else
+        flyToCoinElaborate(coin, selected)
+    end
 end
 
 local function farmLoop(gen)
     if state.busy then return end
     state.busy = true
-    while state.running and gen == state.generation do
-        local ok, err = pcall(farmStep)
-        if not ok then
-            state.status = "Erro: " .. tostring(err):sub(1, 60)
-            task.wait(0.3)
-        else
-            task.wait(CONFIG.LOOP_DELAY + math.random() * 0.04)
+    local okLoop, errLoop = pcall(function()
+        while state.running and gen == state.generation do
+            local ok, err = pcall(farmStep)
+            if not ok then
+                state.status = "Erro: " .. tostring(err):sub(1, 60)
+                task.wait(0.3)
+            else
+                task.wait(math.max(0, CONFIG.LOOP_DELAY) + math.random() * 0.04)
+            end
+        end
+    end)
+    state.busy = false
+    if not state.running or gen ~= state.generation then
+        stopFlight()
+        stopAfk()
+        disconnectCoinRemote()
+        if not okLoop then
+            state.status = "Erro no loop: " .. tostring(errLoop):sub(1, 60)
+        elseif state.stopReason then
+            state.status = state.stopReason
         end
     end
-    state.busy = false
-    if not state.running then stopFlight(); stopAfk(); state.status = "Idle" end
+    if state.stopReason and not state.running then
+        state.stopReason = nil
+    end
 end
+
+-- forward declarations (definidas na secao GUI mais abaixo)
+local COLORS, toast
 
 local function stopFarm()
     state.running = false
     state.generation = (state.generation or 0) + 1
     stopFlight()
     stopAfk()
-    if coinRemoteConn then pcall(function() coinRemoteConn:Disconnect() end); coinRemoteConn = nil end
-    state.status = "Idle"
+    disconnectCoinRemote()
+    if state.stopReason then
+        state.status = state.stopReason
+        state.stopReason = nil
+    else
+        state.status = "Idle"
+    end
 end
 
 local function startFarm()
     if state.running then return end
     while state.busy do task.wait(0.03) end
+    if type(firetouchinterest) ~= "function" then
+        state.status = "firetouchinterest indisponivel"
+        toast and toast("Executor sem firetouchinterest", COLORS and COLORS.red)
+        return
+    end
     state.generation = (state.generation or 0) + 1
     local gen = state.generation
     state.running = true
+    state.stopReason = nil
     state.bag = readBagFromUI() or 0
     state.localBag = 0
     state.cooldown = {}
+    state.uiSyncWindow = os.clock() + 8
     if CONFIG.ANTI_AFK then startAfk() end
     bindCoinRemote()
     task.spawn(farmLoop, gen)
 end
 
 --// Limpeza respawn
-local function onGone() pcall(stopFlight) end
-LocalPlayer.CharacterRemoving:Connect(onGone)
-LocalPlayer.CharacterAdded:Connect(function(char)
+local charDied = {}
+local function onGone()
+    pcall(stopFlight)
+end
+trackConn(LocalPlayer.CharacterRemoving:Connect(function(char)
+    if charDied[char] then
+        pcall(function() charDied[char]:Disconnect() end)
+        charDied[char] = nil
+    end
+    pcall(stopFlight)
+end))
+trackConn(LocalPlayer.CharacterAdded:Connect(function(char)
     task.wait(0.8)
     local h = char:WaitForChild("Humanoid", 5)
-    if h then h.Died:Connect(onGone) end
-    if state.running and inRound() then
-        task.wait(0.4); startFlight()
+    if h then
+        local conn
+        conn = h.Died:Connect(function()
+            pcall(stopFlight)
+            if charDied[char] == conn then
+                pcall(function() conn:Disconnect() end)
+                charDied[char] = nil
+            end
+        end)
+        charDied[char] = conn
     end
-end)
+    if state.running and inRound() then
+        task.wait(0.4)
+        startFlight()
+    end
+end))
 if LocalPlayer.Character then
     local h = LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
-    if h then h.Died:Connect(onGone) end
+    if h then
+        local char = LocalPlayer.Character
+        charDied[char] = h.Died:Connect(onGone)
+    end
 end
 
 --// ==================== GUI ====================
-local COLORS = {
+COLORS = {
     bg      = Color3.fromRGB(12, 9, 18),
     panel   = Color3.fromRGB(22, 16, 34),
     panel2  = Color3.fromRGB(32, 23, 48),
@@ -576,6 +868,7 @@ end
 
 local buttonBase = setmetatable({}, { __mode = "k" })
 local function setBase(b, c) buttonBase[b] = c; b.BackgroundColor3 = c end
+local btnHoverTw = {}
 local function btn(parent, text, size, pos)
     local b = mk("TextButton", {
         Size = size, Position = pos,
@@ -586,11 +879,17 @@ local function btn(parent, text, size, pos)
     }, parent)
     round(b, 8); stroke(b, COLORS.purpleD, 1)
     buttonBase[b] = COLORS.panel2
+    local function hover(color)
+        if btnHoverTw[b] then pcall(function() btnHoverTw[b]:Cancel() end) end
+        local tw = TweenService:Create(b, TweenInfo.new(0.1), { BackgroundColor3 = color })
+        btnHoverTw[b] = tw
+        tw:Play()
+    end
     b.MouseEnter:Connect(function()
-        TweenService:Create(b, TweenInfo.new(0.1), { BackgroundColor3 = Color3.fromRGB(46, 33, 68) }):Play()
+        hover(Color3.fromRGB(46, 33, 68))
     end)
     b.MouseLeave:Connect(function()
-        TweenService:Create(b, TweenInfo.new(0.1), { BackgroundColor3 = buttonBase[b] or COLORS.panel2 }):Play()
+        hover(buttonBase[b] or COLORS.panel2)
     end)
     return b
 end
@@ -613,8 +912,6 @@ gui.DisplayOrder = 999999
 gui.Enabled = true
 local okP = pcall(function() gui.Parent = UI_PARENT end)
 if not okP or not gui.Parent then gui.Parent = PlayerGui end
-ENV._VOID_HUB_GUI = gui
-
 local toastGui = Instance.new("ScreenGui")
 toastGui.Name = "VOID_HUB_Toast"
 toastGui.ResetOnSpawn = false
@@ -622,14 +919,30 @@ toastGui.IgnoreGuiInset = true
 toastGui.DisplayOrder = 1000000
 local okT = pcall(function() toastGui.Parent = UI_PARENT end)
 if not okT or not toastGui.Parent then toastGui.Parent = PlayerGui end
-ENV._VOID_HUB_TOAST = toastGui
-
 local toastSerial = 0
-local function toast(text, color)
+local toastRows = {}
+local function pickToastRow()
+    local now = os.clock()
+    for i = 0, 4 do
+        local r = toastRows[i]
+        if not r or r.expire <= now then return i end
+    end
+    local best, bestExp = 0, math.huge
+    for i = 0, 4 do
+        local r = toastRows[i]
+        if r and r.expire < bestExp then best, bestExp = i, r.expire end
+    end
+    local r = toastRows[best]
+    if r and r.frame and r.frame.Parent then pcall(function() r.frame:Destroy() end) end
+    return best
+end
+function toast(text, color)
     toastSerial += 1
-    local row = (toastSerial - 1) % 5
     local msg = tostring(text)
-    local width = math.clamp(80 + #msg * 6, 210, 340)
+    local charCount
+    pcall(function() charCount = utf8.len(msg) end)
+    local width = math.clamp(80 + (charCount or #msg) * 6, 210, 340)
+    local row = pickToastRow()
     local fr = mk("Frame", {
         Size = UDim2.fromOffset(width, 34),
         Position = UDim2.new(1, 30, 0, 20 + row * 42),
@@ -637,6 +950,8 @@ local function toast(text, color)
         BackgroundColor3 = COLORS.panel,
         BorderSizePixel = 0, Active = false,
     }, toastGui)
+    local slot = { frame = fr, expire = os.clock() + 2.6 }
+    toastRows[row] = slot
     round(fr, 8); stroke(fr, color or COLORS.purple, 1)
     mk("Frame", {
         Size = UDim2.new(0, 4, 1, -10), Position = UDim2.fromOffset(6, 5),
@@ -648,7 +963,8 @@ local function toast(text, color)
         Position = UDim2.new(1, -16, 0, 20 + row * 42),
     }):Play()
     task.delay(2.5, function()
-        if not fr.Parent then return end
+        if toastRows[row] ~= slot or not fr.Parent then return end
+        toastRows[row] = nil
         local y = fr.Position.Y.Offset
         local tw = TweenService:Create(fr, TweenInfo.new(0.22, Enum.EasingStyle.Quad, Enum.EasingDirection.In), {
             Position = UDim2.new(1, 34, 0, y),
@@ -756,17 +1072,34 @@ lbl(pageFarm, "MODE PRESETS", UDim2.new(1, 0, 0, 16), UDim2.fromOffset(2, 0), 10
 local modeRow = mk("Frame", {
     Size = UDim2.new(1, 0, 0, 30), Position = UDim2.fromOffset(0, 18), BackgroundTransparency = 1, Active = false,
 }, pageFarm)
+-- forward declaration: o botao Custom foca o campo MAX COINS da aba Calibration
+local maxCoinsBoxFocus
+local presetButtons = {}
+local function setActivePreset(name)
+    for n, b in pairs(presetButtons) do
+        setBase(b, n == name and COLORS.purpleD or COLORS.panel2)
+    end
+end
 local function selectMode(name, cap)
     CONFIG.MAX_COINS = cap
+    setActivePreset(name)
     state.status = string.format("Modo %s (%d moedas)", name, cap)
     toast(string.format("Limite: %d moedas", cap), COLORS.purple)
 end
 local m1 = btn(modeRow, "Ordinary 40", UDim2.new(1/3, -4, 1, 0), UDim2.new(0, 0, 0, 0))
 local m2 = btn(modeRow, "Elite 50", UDim2.new(1/3, -4, 1, 0), UDim2.new(1/3, 2, 0, 0))
 local m3 = btn(modeRow, "Custom", UDim2.new(1/3, -4, 1, 0), UDim2.new(2/3, 4, 0, 0))
+presetButtons.Ordinary = m1
+presetButtons.Elite = m2
+presetButtons.Custom = m3
 m1.MouseButton1Click:Connect(function() selectMode("Ordinary", 40) end)
 m2.MouseButton1Click:Connect(function() selectMode("Elite", 50) end)
-m3.MouseButton1Click:Connect(function() selectMode("Custom", CONFIG.MAX_COINS) end)
+m3.MouseButton1Click:Connect(function()
+    selectMode("Custom", CONFIG.MAX_COINS)
+    showPage("Calibration")
+    if maxCoinsBoxFocus then pcall(maxCoinsBoxFocus) end
+end)
+setActivePreset(CONFIG.MAX_COINS == 40 and "Ordinary" or (CONFIG.MAX_COINS == 50 and "Elite" or "Custom"))
 
 local startBtn = btn(pageFarm, "START FARM", UDim2.new(1, 0, 0, 46), UDim2.fromOffset(0, 58))
 startBtn.TextSize = 15
@@ -852,50 +1185,61 @@ end
 rowControl(pageCal, 0, "BASE SPEED", "Fronteira comum: 50-60 studs/s", 8, 120, 2,
     function() return CONFIG.BASE_SPEED end,
     function(v) CONFIG.BASE_SPEED = v end)
-rowControl(pageCal, 68, "TOUCH RADIUS", "Limite comum de toque: 8.0 studs", 4, 20, 0.5,
+rowControl(pageCal, 60, "TOUCH RADIUS", "Limite comum de toque: 8.0 studs", 4, 20, 0.5,
     function() return CONFIG.TOUCH_RADIUS end,
     function(v) CONFIG.TOUCH_RADIUS = v end)
-rowControl(pageCal, 136, "DEST JITTER", "Desvio do destino (studs)", 0, 8, 0.5,
+rowControl(pageCal, 120, "DEST JITTER", "Desvio do destino (studs)", 0, 8, 0.5,
     function() return CONFIG.JITTER end,
     function(v) CONFIG.JITTER = v end)
-rowControl(pageCal, 204, "POST-COIN DELAY", "Pausa após coleta (s)", 0.05, 1.0, 0.05,
+rowControl(pageCal, 180, "POST-COIN DELAY", "Pausa após coleta (s)", 0.05, 1.0, 0.05,
     function() return CONFIG.POST_DELAY end,
     function(v) CONFIG.POST_DELAY = v end)
+local maxCoinsBox = rowControl(pageCal, 240, "MAX COINS", "Limite da bolsa (preset Custom)", 1, 999, 1,
+    function() return CONFIG.MAX_COINS end,
+    function(v)
+        CONFIG.MAX_COINS = v
+        setActivePreset("Custom")
+    end)
+maxCoinsBoxFocus = function() maxCoinsBox:CaptureFocus() end
 
-local saveCal = btn(pageCal, "SAVE CONFIG", UDim2.new(1, 0, 0, 32), UDim2.fromOffset(0, 276))
+local saveCal = btn(pageCal, "SAVE CONFIG", UDim2.new(1, 0, 0, 30), UDim2.fromOffset(0, 304))
 saveCal.MouseButton1Click:Connect(function()
-    if type(getgenv) == "function" then
-        local env = getgenv()
-        env.VOID_HUB_CONFIG = {
-            BASE_SPEED = CONFIG.BASE_SPEED,
-            TOUCH_RADIUS = CONFIG.TOUCH_RADIUS,
-            JITTER = CONFIG.JITTER,
-            POST_DELAY = CONFIG.POST_DELAY,
-            MAX_COINS = CONFIG.MAX_COINS,
-            AUTO_RESET = CONFIG.AUTO_RESET,
-        }
+    if type(getgenv) ~= "function" then
+        toast("getgenv indisponivel: config nao persiste", COLORS.red)
+        return
     end
-    toast("Configuracoes salvas", COLORS.green)
+    local ok = pcall(function()
+        local env = getgenv()
+        local saved = {}
+        for k, v in pairs(CONFIG) do saved[k] = v end
+        env.VOID_HUB_CONFIG = saved
+    end)
+    toast(ok and "Configuracoes salvas" or "Falha ao salvar configuracoes", ok and COLORS.green or COLORS.red)
 end)
 
 -- ===== About =====
 lbl(pageAbout, "VOID HUB", UDim2.new(1, 0, 0, 28), UDim2.fromOffset(2, 4), 19, COLORS.purple, true)
 local aboutTxt = lbl(pageAbout,
-    "Boundary Lab Edition v2\n\nMovimento elaborado (Tween Sine InOut + variação + jitter).\nToque com validação de distância real.\nSem PlatformStand persistente.\nLimpeza em Died/CharacterRemoving.\n\nUse a aba Calibration para testar a fronteira do detector.",
+    "Boundary Lab Edition v3\n\nMovimento elaborado (Tween Sine InOut + variação + jitter).\nAproximação em saltos para moedas distantes.\nToque com validação de distância real e confirmação por incremento.\nSem PlatformStand persistente; colisão original restaurada.\nReset com timeout; conexões limpas no stop/recarga.\n\nUse a aba Calibration para testar a fronteira do detector.",
     UDim2.new(1, -4, 0, 180), UDim2.fromOffset(2, 38), 11, COLORS.muted, false)
 aboutTxt.TextWrapped = true
 aboutTxt.TextYAlignment = Enum.TextYAlignment.Top
 
 -- Arrastar
 local function makeDrag(frame, handle)
-    local dragging, dragInput, startPos, startFramePos
+    local dragging, dragInput, startPos, startFramePos, changeConn = false, nil, nil, nil, nil
     handle.InputBegan:Connect(function(input)
         if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
             dragging = true
             startPos = input.Position
             startFramePos = frame.Position
-            input.Changed:Connect(function()
-                if input.UserInputState == Enum.UserInputState.End then dragging = false end
+            if changeConn then pcall(function() changeConn:Disconnect() end) end
+            changeConn = input.Changed:Connect(function()
+                if input.UserInputState == Enum.UserInputState.End then
+                    dragging = false
+                    dragInput = nil
+                    if changeConn then pcall(function() changeConn:Disconnect() end); changeConn = nil end
+                end
             end)
         end
     end)
@@ -904,13 +1248,17 @@ local function makeDrag(frame, handle)
             dragInput = input
         end
     end)
-    UserInputService.InputChanged:Connect(function(input)
+    trackConn(UserInputService.InputChanged:Connect(function(input)
         if dragging and input == dragInput then
             local d = input.Position - startPos
-            frame.Position = UDim2.new(startFramePos.X.Scale, startFramePos.X.Offset + d.X,
-                startFramePos.Y.Scale, startFramePos.Y.Offset + d.Y)
+            local cam = workspace.CurrentCamera
+            local vp = cam and cam.ViewportSize or Vector2.new(1280, 720)
+            local size = frame.AbsoluteSize
+            local nx = math.clamp(startFramePos.X.Offset + d.X, -size.X + 48, vp.X - 48)
+            local ny = math.clamp(startFramePos.Y.Offset + d.Y, 8, vp.Y - 48)
+            frame.Position = UDim2.new(startFramePos.X.Scale, nx, startFramePos.Y.Scale, ny)
         end
-    end)
+    end))
 end
 makeDrag(main, top)
 
@@ -922,33 +1270,34 @@ startBtn.MouseButton1Click:Connect(function()
     end
 end)
 
-UserInputService.InputBegan:Connect(function(input, processed)
+trackConn(UserInputService.InputBegan:Connect(function(input, processed)
     if processed then return end
     if UserInputService:GetFocusedTextBox() then return end
     if input.KeyCode == CONFIG.KEYBIND then
         gui.Enabled = not gui.Enabled
     end
-end)
+end))
 
 local uiAlive = true
-gui.Destroying:Connect(function() uiAlive = false end)
+gui.Destroying:Connect(function()
+    uiAlive = false
+    disconnectAllTracked()
+end)
+local uiState = { running = nil }
 task.spawn(function()
     while uiAlive and gui.Parent do
         pcall(function()
             local bag = currentBag()
-            local limit = CONFIG.MAX_COINS
+            local limit = math.max(1, CONFIG.MAX_COINS)
             progText.Text = string.format("%d / %d", bag, limit)
-            local ratio = limit > 0 and math.clamp(bag / limit, 0, 1) or 0
+            local ratio = math.clamp(bag / limit, 0, 1)
             progFill.Size = UDim2.new(ratio, 0, 1, 0)
             statusLbl.Text = "Status: " .. tostring(state.status)
-            if state.running then
-                startBtn.Text = "STOP FARM"
-                setBase(startBtn, COLORS.redD)
-                dot.BackgroundColor3 = COLORS.green
-            else
-                startBtn.Text = "START FARM"
-                setBase(startBtn, COLORS.panel2)
-                dot.BackgroundColor3 = COLORS.muted
+            if uiState.running ~= state.running then
+                uiState.running = state.running
+                startBtn.Text = state.running and "STOP FARM" or "START FARM"
+                setBase(startBtn, state.running and COLORS.redD or COLORS.panel2)
+                dot.BackgroundColor3 = state.running and COLORS.green or COLORS.muted
             end
             statCoins.Text = tostring(state.stats.coins)
             statResets.Text = tostring(state.stats.resets)
@@ -959,8 +1308,10 @@ task.spawn(function()
 end)
 
 showPage("Farm")
-toast("VOID HUB carregado (v2)", COLORS.purple)
+toast("VOID HUB carregado (v3)", COLORS.purple)
 
+ENV._VOID_HUB_GUI = gui
+ENV._VOID_HUB_TOAST = toastGui
 ENV.VOID_HUB = {
     start = startFarm, stop = stopFarm,
     show = function() gui.Enabled = true end,
@@ -968,5 +1319,17 @@ ENV.VOID_HUB = {
     state = state, config = CONFIG,
 }
 
-print(string.format("[VOID HUB] Loaded | BASE_SPEED=%d | RADIUS=%.1f | JITTER=%.1f | AUTO_RESET=%s",
+-- v3: o hub antigo so e parado/destruido agora, depois do novo estar pronto
+pcall(function()
+    if oldHub and type(oldHub) == "table" and type(oldHub.stop) == "function" and oldHub.state ~= state then
+        oldHub.stop()
+    end
+end)
+for _, old in ipairs({ oldGui, oldToast }) do
+    if old and old ~= gui and old ~= toastGui then
+        pcall(function() old:Destroy() end)
+    end
+end
+
+print(string.format("[VOID HUB] Loaded v3 | BASE_SPEED=%d | RADIUS=%.1f | JITTER=%.1f | AUTO_RESET=%s",
     CONFIG.BASE_SPEED, CONFIG.TOUCH_RADIUS, CONFIG.JITTER, tostring(CONFIG.AUTO_RESET)))

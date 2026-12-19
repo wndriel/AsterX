@@ -426,3 +426,9 @@ A checagem `if type(firetouchinterest) ~= "function"` ocorre dentro de `touchCoi
 - Não há testes automatizados nem validação de sintaxe no repositório (o script depende de APIs de executor: `getgenv`, `gethui`, `firetouchinterest`, `VirtualUser`).
 - O script assume estrutura específica do jogo (`workspace` com modelo tendo `Spawns` e `CoinContainer` com filhos diretos `Coin_Server` contendo `TouchInterest` e `CoinVisual`; GUI `MainGUI` com rótulos de bolsa). Qualquer mudança do jogo quebra essas heurísticas.
 - Várias operações de leitura de estado são repetitivas e caras para um loop de ~50 ms (múltiplas varreduras de `workspace` e `MainGUI` por iteração); cachear referências reduziria custo e detecção.
+
+---
+
+## Status na v3
+
+Todos os 18 itens acima (mais o de `firetouchinterest`) foram **corrigidos** em `voidhub.luau`. Cada seção mantém a linha e a sugestão originais como referência histórica; a correspondência entre falha e correção está na tabela "Correções aplicadas na v3" do [`README.md`](./README.md).

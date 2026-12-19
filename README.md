@@ -1,4 +1,4 @@
-# Void Hub — Lab / Boundary Edition (v2)
+# Void Hub — Lab / Boundary Edition (v3)
 
 Script Luau para Roblox (executor/client-side) com interface gráfica para farm automático de moedas, voo por tween, reset automático ao encher a bolsa e anti-AFK.
 
@@ -8,7 +8,7 @@ Script Luau para Roblox (executor/client-side) com interface gráfica para farm 
 
 | Arquivo | Descrição |
 |---|---|
-| `voidhub.luau` | Script principal (cópia fiel do arquivo original analisado) |
+| `voidhub.luau` | Script principal (**v3**, com as 18 correções aplicadas) |
 | `ANALISE.md` | Análise técnica detalhada das falhas encontradas, com linhas e sugestões de correção |
 | `README.md` | Este arquivo |
 
@@ -96,6 +96,32 @@ A análise completa, com impacto e sugestão de correção para cada item, está
 | 18 | Baixa | **Rotação suspeita no voo**: `CFrame.Angles(math.pi / 2, yaw, 0)` deita o `HumanoidRootPart` em 90° no eixo X. |
 | 19 | Baixa | **`firetouchinterest` só é verificado no momento do toque**; sem a função, o farm continua voando para cada moeda e falhando. |
 
+## Correções aplicadas na v3
+
+Todos os 19 itens da análise foram corrigidos em `voidhub.luau`. O comportamento e a interface foram mantidos reconhecíveis (mesmas abas, mesmos botões, mesma API global).
+
+| # | Falha | Correção aplicada |
+|---|---|---|
+| 1 | Deadlock no reset | `LocalPlayer.CharacterAdded:Wait(8)` com timeout; em caso de falha grava `state.stopReason` e encerra o loop. |
+| 2 | Reset fantasma | `refreshBag` é monotônica fora de `state.uiSyncWindow`; decremento só é aceito na janela aberta após respawn ou troca de mapa. |
+| 3 | Bolsa zerada sem moedas | Rodada agora é detectada por estrutura (`Spawns` + `CoinContainer`); `findActiveMapAndContainer` devolve o container mesmo com 0 moedas vivas e o contador não é zerado por instante vazio. |
+| 4 | Confirmação falsa | Só conta coleta quando `currentBag()` aumenta de fato; moeda que desaparece não é sucesso (a menos que não haja UI nem remote, quando o sumiço é a única evidência). |
+| 5 | Semântica do remote | Heurística dupla em `CoinCollected`: valor maior que a bolsa local é tratado como total; caso contrário, como incremento. |
+| 6 | `state.busy` preso | `farmLoop` roda o laço inteiro dentro de `pcall` e libera `busy` sempre, além de resetar `stopReason`. |
+| 7 | Stall por distância | Nova `flyToCoinStep`: moedas além de `MAX_TP_DIST` são alcançadas em saltos de tween, sem tentar tocar. |
+| 8 | Colisão agressiva | `collisionSaves` guarda o `CanCollide` original de cada parte e restaura exatamente esse valor; nada é alterado se o voo não iniciou. |
+| 9 | Status sobrescrito | `stopReason` é propagado até o `stopFarm`; `coinRemoteConn` é desconectado em todos os caminhos de saída. |
+| 10 | Vazamento de conexões | `trackConn`/`disconnectAllTracked` rastreiam `CharacterRemoving`, `CharacterAdded`, `Died`, `InputBegan` e `InputChanged`; tudo é limpo no stop e ao destruir a GUI. |
+| 11 | Leitura frágil da bolsa | Cache de label (`findBagLabel`, rescan a cada 2 s) com parser ancorado e fallback progressivo; valor fora da faixa descarta o cache. |
+| 12 | SAVE CONFIG incompleto | Serializa todas as chaves de `CONFIG`, com aviso quando `getgenv` não existe. |
+| 13 | Config sem faixa | Tabela `RANGES` + `INTEGER_KEYS` + `math.isfinite` + `math.clamp`; `KEYBIND` validado como `Enum.KeyCode`. |
+| 14 | Limpeza prematura | O hub antigo (`oldHub`, `oldGui`, `oldToast`) só é parado e destruído no final do script, depois de o novo estar pronto. |
+| 15 | Preset Custom fictício | `Custom` abre a aba Calibration e foca o campo **MAX COINS** (novo controle); os três presets mostram o ativo destacado. |
+| 16 | Vazamentos menores | Conexão de `input.Changed` é desconectada ao fim do arraste; `InputChanged` passou para `trackConn`; `pruneCooldown` limpa moedas expiradas; arraste é limitado ao viewport. |
+| 17 | Toasts sobrepostos | 5 linhas gerenciadas por expiração própria e `utf8.len` para a largura. |
+| 18 | Rotação deitada | `syncCharacterToFloat` usa apenas yaw (`CFrame.Angles(0, yaw, 0)`). |
+| 19 | `firetouchinterest` tardio | Verificação prévia em `startFarm`; sem a função o farm não inicia e um toast avisa. |
+
 ## Estado
 
-O código foi publicado **como está**, sem correções aplicadas — o objetivo deste repositório é documentar e analisar as falhas. Contribuições com correções são bem-vindas.
+O código da v3 já está corrigido e publicado. A tabela acima mapeia cada falha descrita em [`ANALISE.md`](./ANALISE.md) para a correção correspondente no script.
