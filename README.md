@@ -26,8 +26,9 @@ authorized test environments and is not an anti-cheat bypass.
   settings for detector experiments.
 - **Persistence:** configuration and counters can be saved to executor files;
   session-only behavior is used when file I/O is unavailable.
-- **Interface:** Farm, Calibration, and About tabs; draggable window; toast
-  notifications; Insert toggles visibility.
+- **Interface:** Farm, Calibration, and About tabs; draggable window; a subtle
+  animated radial background; a clean AsterX title; toast notifications;
+  Insert toggles visibility.
 
 ## Requirements
 

@@ -928,54 +928,51 @@ local main = mk("Frame", {
 }, gui)
 round(main, 14); stroke(main, COLORS.purple, 2)
 
--- === Background: metal album cover (monochrome, procedural) ===
--- 1. Base diagonal gradient (preto → cinza → preto)
+-- === Background: animated lava-glass ===
+-- Low-contrast radial color pools drift behind the controls for a soft lava-lamp effect.
 mk("UIGradient", {
     Rotation = 135,
     Color = ColorSequence.new({
-        ColorSequenceKeypoint.new(0.00, Color3.fromRGB(4, 4, 6)),
-        ColorSequenceKeypoint.new(0.35, Color3.fromRGB(24, 24, 30)),
-        ColorSequenceKeypoint.new(0.50, Color3.fromRGB(38, 38, 46)),
-        ColorSequenceKeypoint.new(0.65, Color3.fromRGB(24, 24, 30)),
-        ColorSequenceKeypoint.new(1.00, Color3.fromRGB(4, 4, 6)),
+        ColorSequenceKeypoint.new(0.00, Color3.fromRGB(8, 10, 16)),
+        ColorSequenceKeypoint.new(0.48, Color3.fromRGB(17, 19, 28)),
+        ColorSequenceKeypoint.new(1.00, Color3.fromRGB(7, 8, 13)),
     }),
 }, main)
 
--- 2. Brushed steel diagonal lines (textura de metal escovado)
-for i = -3, 16 do
-    local trans = 0.88 + (i % 3) * 0.015
-    mk("Frame", {
-        Size = UDim2.new(1.8, 0, 0, 1),
-        Position = UDim2.new(-0.35, 0, i * 0.065, 0),
-        BackgroundColor3 = Color3.fromRGB(150, 150, 160),
-        BackgroundTransparency = trans,
+local function addLavaBlob(color, size, startPos, endPos, duration, alpha)
+    local blob = mk("Frame", {
+        Name = "LavaBlob",
+        Size = UDim2.fromOffset(size, size),
+        Position = startPos,
+        AnchorPoint = Vector2.new(0.5, 0.5),
+        BackgroundColor3 = color,
+        BackgroundTransparency = alpha,
         BorderSizePixel = 0,
-        Rotation = -24,
         ZIndex = 1,
     }, main)
+    mk("UICorner", { CornerRadius = UDim.new(1, 0) }, blob)
+    mk("UIGradient", {
+        Type = Enum.GradientType.Radial,
+        Color = ColorSequence.new(color:Lerp(Color3.fromRGB(255, 210, 170), 0.18), color),
+        Transparency = NumberSequence.new({
+            NumberSequenceKeypoint.new(0, 0.18),
+            NumberSequenceKeypoint.new(0.55, 0.48),
+            NumberSequenceKeypoint.new(1, 1),
+        }),
+    }, blob)
+
+    local drift = TweenService:Create(blob,
+        TweenInfo.new(duration, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut, -1, true),
+        { Position = endPos, Size = UDim2.fromOffset(size * 1.12, size * 1.12) })
+    drift:Play()
 end
 
--- 3. Vignette (2 eixos, escurece bordas)
-local function addVignette(rot)
-    local v = mk("Frame", {
-        Size = UDim2.new(1, 0, 1, 0),
-        BackgroundColor3 = Color3.fromRGB(0, 0, 0),
-        BorderSizePixel = 0,
-        ZIndex = 1,
-    }, main)
-    mk("UIGradient", {
-        Rotation = rot,
-        Transparency = NumberSequence.new({
-            NumberSequenceKeypoint.new(0.0, 0.50),
-            NumberSequenceKeypoint.new(0.3, 0.95),
-            NumberSequenceKeypoint.new(0.7, 0.95),
-            NumberSequenceKeypoint.new(1.0, 0.50),
-        }),
-    }, v)
-    round(v, 14)
-end
-addVignette(0)
-addVignette(90)
+addLavaBlob(Color3.fromRGB(190, 72, 48), 210,
+    UDim2.new(0.33, 0, 0.30, 0), UDim2.new(0.42, 0, 0.45, 0), 8, 0.34)
+addLavaBlob(Color3.fromRGB(130, 66, 132), 230,
+    UDim2.new(0.65, 0, 0.35, 0), UDim2.new(0.58, 0, 0.49, 0), 10, 0.38)
+addLavaBlob(Color3.fromRGB(210, 115, 56), 185,
+    UDim2.new(0.48, 0, 0.76, 0), UDim2.new(0.36, 0, 0.69, 0), 7, 0.46)
 
 local top = mk("Frame", {
     Size = UDim2.new(1, 0, 0, 54),
@@ -984,35 +981,19 @@ local top = mk("Frame", {
     ZIndex = 3,
 }, main)
 
--- Title: lettering abstrato/minimalista (Jura — geométrica fina, tipo marca de luxo)
+-- Simple, readable title.
 local titleLbl = mk("TextLabel", {
     Size = UDim2.new(1, -90, 0, 34),
-    Position = UDim2.fromOffset(14, 0),
+    Position = UDim2.fromOffset(16, 0),
     BackgroundTransparency = 1,
-    Text = "A S T E R X",
-    Font = Enum.Font.Jura,
-    TextSize = 32,
+    Text = "AsterX",
+    Font = Enum.Font.GothamBold,
+    TextSize = 25,
     TextColor3 = Color3.fromRGB(240, 240, 245),
     TextXAlignment = Enum.TextXAlignment.Left,
     TextYAlignment = Enum.TextYAlignment.Center,
     ZIndex = 4,
 }, top)
-mk("UIGradient", {
-    Rotation = 90,
-    Color = ColorSequence.new({
-        ColorSequenceKeypoint.new(0.00, Color3.fromRGB(255, 255, 255)),
-        ColorSequenceKeypoint.new(0.30, Color3.fromRGB(200, 200, 210)),
-        ColorSequenceKeypoint.new(0.50, Color3.fromRGB(70, 70, 80)),
-        ColorSequenceKeypoint.new(0.55, Color3.fromRGB(120, 120, 130)),
-        ColorSequenceKeypoint.new(0.75, Color3.fromRGB(200, 200, 210)),
-        ColorSequenceKeypoint.new(1.00, Color3.fromRGB(245, 245, 250)),
-    }),
-}, titleLbl)
-mk("UIStroke", {
-    Color = Color3.fromRGB(0, 0, 0),
-    Thickness = 1.5,
-    ApplyStrokeMode = Enum.ApplyStrokeMode.Contextual,
-}, titleLbl)
 
 -- Subtitle: monospace tech ("//" = comentário de código)
 lbl(top, "// B O U N D A R Y   E D I T I O N   v 3",
