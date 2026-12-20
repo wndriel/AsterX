@@ -1,4 +1,4 @@
-# ASTERX — Boundary Edition v3
+# ASTERX — Boundary Edition v4.6
 
 ![Status](https://img.shields.io/badge/status-experimental-orange)
 ![Purpose](https://img.shields.io/badge/purpose-private%20testing-blue)
@@ -9,23 +9,25 @@
 > run it in public games or against other players. It may violate Roblox or game
 > rules and can result in account enforcement.
 
-ASTERX is a Luau research artifact for evaluating detection of client-side
+ASTERX v4.6 is a Luau research artifact for evaluating detection of client-side
 movement, interaction, and automation patterns. It is designed for private,
 authorized test environments and is not an anti-cheat bypass.
 
 ## Features
 
 - **Movement and farming:** tween-based movement with speed variation and
-  destination jitter, plus distance-checked coin interaction.
+  destination jitter, plus distance-checked coin interaction. Initial speed is
+  28 studs/s.
 - **Bag handling:** configurable bag limit and optional character reset when the
   limit is reached.
-- **Auto Knife:** optional tool detection, target search, approach, and tool
-  activation with a configurable cooldown. Keep this disabled unless testing in
-  a controlled place with consenting participants or test dummies.
+- **Kill Competition:** optional tool detection, target search, approach, and
+  tool activation with a configurable cooldown. Keep this disabled unless
+  testing in a controlled place with consenting participants or test dummies.
 - **Calibration controls:** adjustable movement, interaction, and targeting
   settings for detector experiments.
 - **Persistence:** configuration and counters can be saved to executor files;
-  session-only behavior is used when file I/O is unavailable.
+  session-only behavior is used when file I/O is unavailable. Existing configs
+  with the previous 52 studs/s starting value migrate to 28 on first load.
 - **Interface:** Farm, Calibration, and About tabs; draggable window; a subtle
   animated radial background; a clean AsterX title; toast notifications;
   Insert toggles visibility.
@@ -44,7 +46,7 @@ APIs vary by executor. Persistence requires `writefile`, `readfile`, and
 3. Load `AsterX.luau` only in that private test environment.
 4. Press **Insert** to show or hide the interface.
 5. Use the Farm and Calibration tabs to run the specific detector scenarios you
-   intend to measure. Leave Auto Knife disabled unless your test specifically
+   intend to measure. Leave Kill Competition disabled unless your test specifically
    requires it.
 
 Do not use this script in public matchmaking or on games you do not control.

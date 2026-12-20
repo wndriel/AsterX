@@ -1,11 +1,17 @@
 --[[
-    ASTERX | BOUNDARY EDITION — v4.2 (KNIFE + PERSIST + SMOOTH)
+    ASTERX | BOUNDARY EDITION — v4.6 (KNIFE + PERSIST + SMOOTH)
     v2: correção do voo, checkbox Auto Reset.
     v3: Auto Knife Farm, persistência em disco, fontes abstratas, rename ASTERX.
     v4: background procedural animado, cache de bag label, GUI em chunks.
-    v4.1: Kill Competition (preserva último alvo), contador +1 por kill confirmado.
-    v4.2: kill confirmation polling (1s), recently-killed exclusion (2s grace),
-          full English UI.
+    v4.1: Kill Competition (preserva último alvo).
+    v4.2: kill polling, English UI.
+    v4.3: model-based tracking, check de count dentro do tryAttackKnife.
+    v4.4: throttle de inRound() e getAliveCount().
+    v4.5: counter per-attack, last-alive via attackedRecently (HP-independent).
+    v4.6: hot-path optimizations — duration-based tween wait (no 40Hz polling),
+          pickCoin sem pcall/FindFirstChild, readBagFromUI com text cache,
+          syncCharacterToFloat com pcall pré-definido, background tweens mais
+          lentos (60s/20s), pre-warm de inRound no load.
 ]]
 
 --// Cleanup
@@ -96,8 +102,9 @@ local DEFAULTS = {
     KNIFE_RANGE          = 14,
     KNIFE_APPROACH_SPEED = 60,
     KNIFE_TARGET_RADIUS  = 35,
-    KILL_CONFIRM_TIMEOUT = 1.0,
-    RECENT_KILL_GRACE    = 2.0,
+    KILL_GRACE           = 5.0,
+    SCAN_THROTTLE        = 0.3,
+    USE_KILLS_LEADERSTAT = true,
 }
 
 local CONFIG = {}
@@ -113,7 +120,7 @@ do
                 CONFIG[k] = v
             end
         end
-        -- Move the old 52-stud starting speed to the new 28-stud default once.
+        -- Migrate the old 52-stud initial setting once, while preserving later choices.
         if (tonumber(fileCfg._version) or 0) < configVersion
             and tonumber(fileCfg.BASE_SPEED) == 52 then
             CONFIG.BASE_SPEED = DEFAULTS.BASE_SPEED
@@ -167,12 +174,54 @@ loadStats()
 
 local function getChar() return LocalPlayer.Character end
 local function getRoot()
-    local c = getChar()
+    local c = LocalPlayer.Character
     return c and (c:FindFirstChild("HumanoidRootPart") or c:FindFirstChild("Torso"))
 end
 local function getHumanoid()
-    local c = getChar()
+    local c = LocalPlayer.Character
     return c and c:FindFirstChildOfClass("Humanoid")
+end
+
+--// Kills leaderstat detection (optional sync)
+local killsStat = nil
+local startingKills = 0
+
+local function findKillsStat()
+    local stats = LocalPlayer:FindFirstChild("leaderstats")
+    if not stats then return nil end
+    for _, v in ipairs(stats:GetChildren()) do
+        if v:IsA("IntValue") then
+            local n = string.lower(v.Name)
+            if n:find("kill") or n:find("elim") then
+                return v
+            end
+        end
+    end
+    return nil
+end
+
+local function setupKillsStat()
+    killsStat = findKillsStat()
+    if killsStat then
+        startingKills = killsStat.Value
+    end
+end
+
+setupKillsStat()
+LocalPlayer.CharacterAdded:Connect(function()
+    task.wait(1.0)
+    setupKillsStat()
+end)
+
+local function getKillsDisplay()
+    if CONFIG.USE_KILLS_LEADERSTAT and killsStat and killsStat.Parent then
+        local delta = killsStat.Value - startingKills
+        if delta > state.stats.knifeHits then
+            state.stats.knifeHits = delta
+        end
+        return math.max(state.stats.knifeHits, delta)
+    end
+    return state.stats.knifeHits
 end
 
 --// AFK
@@ -197,7 +246,6 @@ local function isLiveCoin(o)
     return o and o.Parent
         and o.Name == "Coin_Server"
         and o:IsA("BasePart")
-        and o:IsDescendantOf(workspace)
         and o:FindFirstChild("TouchInterest") ~= nil
         and o:FindFirstChild("CoinVisual") ~= nil
 end
@@ -206,68 +254,105 @@ local function getLiveCoins(container)
     local r = {}
     if not container or not container.Parent then return r end
     for _, o in ipairs(container:GetChildren()) do
-        if isLiveCoin(o) then r[#r + 1] = o end
+        if o:IsA("BasePart")
+           and o.Name == "Coin_Server"
+           and o:FindFirstChild("TouchInterest") ~= nil
+           and o:FindFirstChild("CoinVisual") ~= nil then
+            r[#r + 1] = o
+        end
     end
     return r
 end
 
+-- v4.6: cheap child-count pre-check before full filter
 local function findActiveMapAndContainer()
     local bestMap, bestContainer, bestCoins = nil, nil, {}
+    local bestCount = 0
     for _, m in ipairs(workspace:GetChildren()) do
         if m:IsA("Model") and m.Name ~= "Lobby" then
             local sp = m:FindFirstChild("Spawns")
             local cc = m:FindFirstChild("CoinContainer")
             if sp and cc then
-                local coins = getLiveCoins(cc)
-                if #coins > #bestCoins then
-                    bestMap, bestContainer, bestCoins = m, cc, coins
+                if #cc:GetChildren() > bestCount then
+                    local coins = getLiveCoins(cc)
+                    if #coins > bestCount then
+                        bestMap, bestContainer, bestCoins = m, cc, coins
+                        bestCount = #coins
+                    end
                 end
             end
         end
     end
-    if #bestCoins == 0 then return nil, nil, {} end
+    if bestCount == 0 then return nil, nil, {} end
     return bestMap, bestContainer, bestCoins
 end
 
-local function findCoinContainer()
-    local _, c = findActiveMapAndContainer()
-    return c
-end
+local lastInRoundCheck = 0
+local lastInRoundActive = false
+local lastInRoundContainer = nil
 
 local function inRound()
+    local now = tick()
+    if now - lastInRoundCheck < CONFIG.SCAN_THROTTLE then
+        if lastInRoundActive then
+            if lastInRoundContainer and lastInRoundContainer.Parent then
+                return true, lastInRoundContainer
+            end
+        else
+            return false, nil
+        end
+    end
     local _, cc = findActiveMapAndContainer()
-    return cc ~= nil, cc
+    lastInRoundCheck = now
+    lastInRoundActive = cc ~= nil
+    lastInRoundContainer = cc
+    return lastInRoundActive, cc
 end
 
+-- v4.6: no pcall, no FindFirstChild x2, squared distance
 local function pickCoin(origin, maxDist, container)
     if not container or not container.Parent then return nil, nil end
-    local coins = getLiveCoins(container)
-    local best, bestD
+    local best, bestD2
     local now = os.clock()
-    for _, coin in ipairs(coins) do
-        local exp = state.cooldown[coin]
-        if not exp or exp <= now then
-            local ok, d = pcall(function() return (coin.Position - origin).Magnitude end)
-            if ok and d <= (maxDist or math.huge) and (not bestD or d < bestD) then
-                best, bestD = coin, d
+    local maxD2 = maxDist and (maxDist * maxDist) or math.huge
+    for _, coin in ipairs(container:GetChildren()) do
+        if coin.Parent
+           and coin.Name == "Coin_Server"
+           and coin:IsA("BasePart")
+           and coin:FindFirstChild("TouchInterest") then
+            local exp = state.cooldown[coin]
+            if not exp or exp <= now then
+                local p = coin.Position
+                local dx, dy, dz = p.X - origin.X, p.Y - origin.Y, p.Z - origin.Z
+                local d2 = dx * dx + dy * dy + dz * dz
+                if d2 <= maxD2 and (not bestD2 or d2 < bestD2) then
+                    best, bestD2 = coin, d2
+                end
             end
         end
     end
-    return best, bestD
+    if not best then return nil, nil end
+    return best, math.sqrt(bestD2)
 end
 
---// Bag reading with cache
+--// Bag reading with text cache (v4.6: skip regex when text unchanged)
 local bagLabel = nil
+local lastBagText = nil
+local lastBagValue = nil
+
 local function readBagFromUI()
     if bagLabel and bagLabel.Parent then
-        local ok, txt = pcall(function() return tostring(bagLabel.Text or "") end)
-        if ok then
-            local v = tonumber(txt:match("(%d+)%s*/")) or tonumber(txt:match("^%s*(%d+)%s*$"))
-            if v and v >= 0 and v <= CONFIG.MAX_COINS + 10 then
-                return v
-            end
+        local txt = tostring(bagLabel.Text or "")
+        if txt == lastBagText then
+            return lastBagValue
         end
-        bagLabel = nil
+        lastBagText = txt
+        local v = tonumber(txt:match("(%d+)%s*/")) or tonumber(txt:match("^%s*(%d+)%s*$"))
+        if v and v >= 0 and v <= CONFIG.MAX_COINS + 10 then
+            lastBagValue = v
+            return v
+        end
+        return nil
     end
     local gui = PlayerGui:FindFirstChild("MainGUI")
     if not gui then return nil end
@@ -283,6 +368,8 @@ local function readBagFromUI()
                     local n = string.lower(p.Name)
                     if n:find("coin", 1, true) or n:find("bag", 1, true) then
                         bagLabel = o
+                        lastBagText = txt
+                        lastBagValue = v
                         return v
                     end
                     p = p.Parent
@@ -361,30 +448,29 @@ local function createFloatPart()
     return p
 end
 
+-- v4.6: predefined function instead of closure per frame
+local function doSetCFrame(root, dest)
+    root.CFrame = dest
+    root.AssemblyLinearVelocity = Vector3.zero
+    root.AssemblyAngularVelocity = Vector3.zero
+end
+
 local function syncCharacterToFloat()
     if not state.floatActive then return end
-    local root = getRoot()
+    local c = LocalPlayer.Character
+    if not c then return end
+    local root = c:FindFirstChild("HumanoidRootPart") or c:FindFirstChild("Torso")
+    if not root or not root.Parent then return end
     local fp = state.floatPart
-    if not root or not root.Parent or not root:IsDescendantOf(workspace) then return end
-    if not fp or not fp.Parent or not fp:IsDescendantOf(workspace) then return end
-    pcall(function()
-        if not state.floatActive then return end
-        if not root or not root:IsDescendantOf(workspace) then return end
-        if not fp or not fp:IsDescendantOf(workspace) then return end
-        local cam = workspace.CurrentCamera
-        local yaw = 0
-        if cam then
-            local look = cam.CFrame.LookVector
-            yaw = math.atan2(-look.X, -look.Z)
-        end
-        local dest = CFrame.new(fp.Position) * CFrame.Angles(math.pi / 2, yaw, 0)
-        if not root.Parent or not root:IsDescendantOf(workspace) then return end
-        root.CFrame = dest
-        if root.Parent and root:IsDescendantOf(workspace) then
-            root.AssemblyLinearVelocity = Vector3.zero
-            root.AssemblyAngularVelocity = Vector3.zero
-        end
-    end)
+    if not fp or not fp.Parent then return end
+    local cam = workspace.CurrentCamera
+    local yaw = 0
+    if cam then
+        local look = cam.CFrame.LookVector
+        yaw = math.atan2(-look.X, -look.Z)
+    end
+    local dest = CFrame.new(fp.Position) * CFrame.Angles(math.pi / 2, yaw, 0)
+    pcall(doSetCFrame, root, dest)
 end
 
 local function startFlight()
@@ -434,15 +520,15 @@ local function touchCoinSafe(coin, root)
     end)
 end
 
+-- v4.6: duration-based tween wait (20Hz polling, no isLiveCoin in loop)
 local function flyToCoinElaborate(coin, container)
     local root = getRoot()
     local fp = state.floatPart
     if not root or not root.Parent or not fp or not fp.Parent then return false end
+    if not container or not container.Parent then return false end
     if not isLiveCoin(coin) then return false end
-    if findCoinContainer() ~= container then return false end
     local beforeBag = currentBag()
-    local okP, coinPos = pcall(function() return coin.Position end)
-    if not okP or not isLiveCoin(coin) then return false end
+    local coinPos = coin.Position
 
     local jr = math.min(CONFIG.JITTER, math.max(0, CONFIG.TOUCH_RADIUS - 1.0))
     local jitter = Vector3.new(
@@ -451,8 +537,7 @@ local function flyToCoinElaborate(coin, container)
         (math.random() - 0.5) * 2 * jr
     )
     local destination = coinPos + Vector3.new(0, CONFIG.LIFT, 0) + jitter
-    local okD, distance = pcall(function() return (destination - fp.Position).Magnitude end)
-    if not okD or not fp.Parent then return false end
+    local distance = (destination - fp.Position).Magnitude
 
     local factor = 1.0 - (math.random() * CONFIG.SPEED_VAR)
     local speed = math.max(8, CONFIG.BASE_SPEED * factor)
@@ -467,33 +552,37 @@ local function flyToCoinElaborate(coin, container)
     state.activeTween = tween
     if not pcall(function() tween:Play() end) then state.activeTween = nil; return false end
 
-    while state.running and state.floatActive and fp.Parent and isLiveCoin(coin) do
-        local okS, ps = pcall(function() return tween.PlaybackState end)
-        if not okS or ps ~= Enum.PlaybackState.Playing then break end
-        task.wait(0.025)
-    end
-
-    local shouldContinue = state.running and state.floatActive and fp.Parent
-        and isLiveCoin(coin) and findCoinContainer() == container
-    local okS2, ps2 = pcall(function() return tween.PlaybackState end)
-    if okS2 and ps2 == Enum.PlaybackState.Playing and not shouldContinue then
-        pcall(function() tween:Cancel() end)
-        pcall(function() RunService.Heartbeat:Wait() end)
+    -- Wait for tween (duration + buffer). Cheap polling at 20Hz, no pcall/PlaybackState.
+    local endTime = tick() + duration + 0.1
+    while tick() < endTime do
+        if not state.running or not state.floatActive or not fp.Parent or not coin.Parent then
+            pcall(function() tween:Cancel() end)
+            if state.activeTween == tween then state.activeTween = nil end
+            return false
+        end
+        task.wait(0.05)
     end
     if state.activeTween == tween then state.activeTween = nil end
-    if not shouldContinue then return false end
+
+    if not coin.Parent or not state.running or not state.floatActive then
+        return false
+    end
     syncCharacterToFloat()
 
     task.wait(0.015 + math.random() * 0.03)
     root = getRoot()
-    if not root or not root.Parent or not isLiveCoin(coin) or not fp.Parent then return false end
+    if not root or not root.Parent or not coin.Parent or not fp.Parent then return false end
     touchCoinSafe(coin, root)
 
+    -- Verify: coin.Parent first (cheap), then bag check
     local t0 = os.clock()
     local confirmed = false
     while state.running and os.clock() - t0 < 0.65 do
+        if not coin.Parent then
+            confirmed = true; break
+        end
         refreshBag()
-        if currentBag() > beforeBag or not isLiveCoin(coin) then
+        if currentBag() > beforeBag then
             confirmed = true; break
         end
         task.wait(0.04)
@@ -514,7 +603,7 @@ local function flyToCoinElaborate(coin, container)
     return confirmed
 end
 
---// KNIFE — Kill Competition (v4.2)
+--// KNIFE — Kill Competition (v4.5 strategy)
 local KNIFE_PATTERNS = {"knife","faca","blade","dagger","sword","katana","stiletto","machete","adaga"}
 
 local function isKnifeTool(tool)
@@ -561,20 +650,30 @@ local function ensureKnifeEquipped()
     return tool
 end
 
--- recentlyKilled: weak-key map from Humanoid → tick() when we killed it
--- Excludes from count/target for RECENT_KILL_GRACE seconds to absorb
--- client-side HP replication lag after death.
-local recentlyKilled = setmetatable({}, { __mode = "k" })
+-- Track attacked targets (HP-independent "presumed dead")
+local attackedRecently = setmetatable({}, { __mode = "k" })
 
-local function markKilled(hum)
-    if hum then recentlyKilled[hum] = tick() end
+local function markAttacked(model)
+    if model then attackedRecently[model] = tick() end
 end
 
-local function isRecentlyKilled(hum)
-    if not hum then return false end
-    local t = recentlyKilled[hum]
+local function isRecentlyAttacked(model)
+    if not model then return false end
+    local t = attackedRecently[model]
     if not t then return false end
-    return (tick() - t) < CONFIG.RECENT_KILL_GRACE
+    return (tick() - t) < CONFIG.KILL_GRACE
+end
+
+local function resetAttacked()
+    attackedRecently = setmetatable({}, { __mode = "k" })
+end
+
+local function isEffectivelyAlive(model, hum)
+    if not hum or hum.Health <= 0 then return false end
+    if isRecentlyAttacked(model) then return false end
+    local ok, st = pcall(function() return hum:GetState() end)
+    if ok and st == Enum.HumanoidStateType.Dead then return false end
+    return true
 end
 
 local function findKnifeTarget(maxDist)
@@ -588,7 +687,7 @@ local function findKnifeTarget(maxDist)
     for _, obj in ipairs(workspace:GetChildren()) do
         if obj ~= myChar and obj:IsA("Model") then
             local hum = obj:FindFirstChildOfClass("Humanoid")
-            if hum and hum.Health > 0 and not isRecentlyKilled(hum) then
+            if hum and isEffectivelyAlive(obj, hum) then
                 local hrp = obj:FindFirstChild("HumanoidRootPart")
                     or obj:FindFirstChild("Torso")
                     or obj:FindFirstChild("UpperTorso")
@@ -614,7 +713,7 @@ local function countAliveTargets()
     for _, obj in ipairs(workspace:GetChildren()) do
         if obj ~= myChar and obj:IsA("Model") then
             local hum = obj:FindFirstChildOfClass("Humanoid")
-            if hum and hum.Health > 0 and not isRecentlyKilled(hum) then
+            if hum and isEffectivelyAlive(obj, hum) then
                 local hrp = obj:FindFirstChild("HumanoidRootPart")
                     or obj:FindFirstChild("Torso")
                     or obj:FindFirstChild("UpperTorso")
@@ -630,10 +729,27 @@ local function countAliveTargets()
     return count
 end
 
+local lastCountCheck = 0
+local lastCount = 999
+
+local function getAliveCount()
+    local now = tick()
+    if now - lastCountCheck < CONFIG.SCAN_THROTTLE then
+        return lastCount
+    end
+    lastCount = countAliveTargets()
+    lastCountCheck = now
+    return lastCount
+end
+
 local knifeCooldownUntil = 0
 
 local function tryAttackKnife(targetPart)
     if tick() < knifeCooldownUntil then return false end
+    if getAliveCount() <= 1 then
+        state.status = "Last target preserved"
+        return false
+    end
     local tool = ensureKnifeEquipped()
     if not tool then
         state.status = "Knife not found"
@@ -644,9 +760,7 @@ local function tryAttackKnife(targetPart)
     local okD, dist = pcall(function() return (root.Position - targetPart.Position).Magnitude end)
     if not okD or dist > CONFIG.KNIFE_RANGE then return false end
 
-    -- Capture HP before the strike
-    local hum = targetPart.Parent:FindFirstChildOfClass("Humanoid")
-    local beforeHP = hum and hum.Health or 0
+    local model = targetPart.Parent
 
     local ok = pcall(function() tool:Activate() end)
     if not ok then
@@ -657,41 +771,23 @@ local function tryAttackKnife(targetPart)
     end
     knifeCooldownUntil = tick() + CONFIG.KNIFE_COOLDOWN
 
-    -- Poll up to KILL_CONFIRM_TIMEOUT for kill (server replication can lag)
-    local killed = false
-    if hum and beforeHP > 0 then
-        local deadline = tick() + CONFIG.KILL_CONFIRM_TIMEOUT
-        while tick() < deadline and state.running do
-            local okCheck, isDead = pcall(function()
-                if not hum or not hum.Parent then return true end
-                return hum.Health <= 0
-            end)
-            if okCheck and isDead then
-                killed = true
-                break
-            end
-            task.wait(0.03)
-        end
-    end
+    markAttacked(model)
+    lastCountCheck = 0
 
-    if killed then
-        markKilled(hum)
-        state.stats.knifeHits += 1
-        markStatsDirty()
-        state.status = string.format("Knife kill (%.0f studs)", dist)
-    else
-        state.status = string.format("Knife hit (%.0f studs)", dist)
-    end
+    state.stats.knifeHits += 1
+    markStatsDirty()
+
+    state.status = string.format("Knife hit (%.0f studs)", dist)
     return true
 end
 
+-- v4.6: duration-based tween wait, no isLiveCoin polling
 local function flyToTargetForKnife(targetPart)
     local root = getRoot()
     local fp = state.floatPart
     if not root or not fp then return false end
     if not targetPart or not targetPart.Parent then return false end
-    local okP, pos = pcall(function() return targetPart.Position end)
-    if not okP then return false end
+    local pos = targetPart.Position
 
     local offset = Vector3.new(
         (math.random() - 0.5) * 3,
@@ -699,8 +795,7 @@ local function flyToTargetForKnife(targetPart)
         (math.random() - 0.5) * 3
     )
     local desired = pos + offset
-    local okD, dist = pcall(function() return (desired - fp.Position).Magnitude end)
-    if not okD then return false end
+    local dist = (desired - fp.Position).Magnitude
     if dist < 1 then return true end
 
     local speed = math.max(20, CONFIG.KNIFE_APPROACH_SPEED)
@@ -714,8 +809,14 @@ local function flyToTargetForKnife(targetPart)
     state.activeTween = tween
     if not pcall(function() tween:Play() end) then state.activeTween = nil; return false end
 
-    while state.running and state.floatActive and fp.Parent and tween.PlaybackState == Enum.PlaybackState.Playing do
-        task.wait(0.025)
+    local endTime = tick() + duration + 0.1
+    while tick() < endTime do
+        if not state.running or not state.floatActive or not fp.Parent then
+            pcall(function() tween:Cancel() end)
+            if state.activeTween == tween then state.activeTween = nil end
+            return false
+        end
+        task.wait(0.05)
     end
     if state.activeTween == tween then state.activeTween = nil end
     syncCharacterToFloat()
@@ -724,20 +825,17 @@ end
 
 local function knifeStep()
     if not CONFIG.KNIFE_ENABLED then return false end
-    if tick() < knifeCooldownUntil then
-        task.wait(0.05)
-        return true
-    end
-    -- Kill Competition: preserve the last alive target (don't end the round)
-    if countAliveTargets() <= 1 then
-        state.status = "Last target preserved"
+    if tick() < knifeCooldownUntil then return true end
+    local cnt = getAliveCount()
+    if cnt <= 1 then
+        state.status = string.format("Last target preserved (%d alive)", cnt)
         return false
     end
     local target, dist = findKnifeTarget()
     if not target then return false end
 
     if dist and dist > CONFIG.KNIFE_RANGE then
-        state.status = string.format("Approaching target (%.0f studs)", dist)
+        state.status = string.format("Approaching target (%.0f studs, %d alive)", dist, cnt)
         if not state.floatActive then
             if not startFlight() then return false end
         end
@@ -778,7 +876,7 @@ end
 --// Main loop
 local function farmStep()
     local root = getRoot()
-    if not root or not root.Parent or not root:IsDescendantOf(workspace) then
+    if not root or not root.Parent then
         state.status = "Waiting for character"
         stopFlight()
         return
@@ -789,6 +887,7 @@ local function farmStep()
         if state.floatActive then stopFlight() end
         state.currentContainer = nil
         state.cooldown = {}
+        resetAttacked()
         state.bag = 0
         state.localBag = 0
         task.wait(0.25)
@@ -797,6 +896,8 @@ local function farmStep()
     if state.currentContainer ~= container then
         state.currentContainer = container
         state.cooldown = {}
+        resetAttacked()
+        lastCountCheck = 0
         state.status = "New map"
     end
     refreshBag()
@@ -870,6 +971,8 @@ local function startFarm()
     state.bag = readBagFromUI() or 0
     state.localBag = 0
     state.cooldown = {}
+    -- v4.6: don't force fresh scan; rely on inRound's Parent check for cache invalidation
+    lastCountCheck = 0
     if CONFIG.ANTI_AFK then startAfk() end
     bindCoinRemote()
     task.spawn(farmLoop, gen)
@@ -1052,7 +1155,7 @@ TweenService:Create(mainStroke,
     TweenInfo.new(3.5, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut, -1, true),
     { Thickness = 2.8 }):Play()
 
--- ==================== BACKGROUND (animated monochrome) ====================
+-- ==================== BACKGROUND (v4.6: slower tweens) ====================
 mk("UIGradient", {
     Rotation = 135,
     Color = ColorSequence.new({
@@ -1084,8 +1187,9 @@ do
         }),
     }, rotFrame)
     pcall(function()
+        -- v4.6: 60s instead of 30s
         TweenService:Create(rotGrad,
-            TweenInfo.new(30, Enum.EasingStyle.Linear, Enum.EasingDirection.InOut, -1, false),
+            TweenInfo.new(60, Enum.EasingStyle.Linear, Enum.EasingDirection.InOut, -1, false),
             { Rotation = 360 }):Play()
     end)
 end
@@ -1108,8 +1212,9 @@ do
         }),
     }, sweep)
     pcall(function()
+        -- v4.6: 20s instead of 8s
         TweenService:Create(sweep,
-            TweenInfo.new(8, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut, -1, true),
+            TweenInfo.new(20, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut, -1, true),
             { Position = UDim2.new(1.15, 0, -0.7, 0) }):Play()
     end)
 end
@@ -1187,7 +1292,7 @@ mk("UIStroke", {
     ApplyStrokeMode = Enum.ApplyStrokeMode.Contextual,
 }, titleLbl)
 
-lbl(top, "// B O U N D A R Y   E D I T I O N   v 4.2",
+lbl(top, "// B O U N D A R Y   E D I T I O N   v 4.6",
     UDim2.new(1, -90, 0, 14), UDim2.fromOffset(18, 34), 9, COLORS.muted, true)
 
 local closeB = btn(top, "×", UDim2.fromOffset(30, 28), UDim2.new(1, -42, 0, 12))
@@ -1343,7 +1448,7 @@ checkboxRow(pageFarm, 278, "Kill Competition",
     end)
 
 local tip = lbl(pageFarm,
-    "Elaborate movement (Sine + jitter + variation). Distance validated before touch. Kill Competition: equips + Activate() with 0.85s cooldown, preserving the last alive target. Adjust in the Calibration tab.",
+    "Elaborate movement (Sine + jitter + variation). Distance validated before touch. Kill Competition: equips + Activate() with 0.85s cooldown, preserving the last alive target. Counter is per-attack (uses Kills leaderstat if present). Adjust in the Calibration tab.",
     UDim2.new(1, -4, 0, 46), UDim2.fromOffset(2, 306), 10, COLORS.muted, false)
 tip.TextWrapped = true
 tip.TextYAlignment = Enum.TextYAlignment.Top
@@ -1403,8 +1508,9 @@ saveCal.MouseButton1Click:Connect(function()
         KNIFE_RANGE          = CONFIG.KNIFE_RANGE,
         KNIFE_APPROACH_SPEED = CONFIG.KNIFE_APPROACH_SPEED,
         KNIFE_TARGET_RADIUS  = CONFIG.KNIFE_TARGET_RADIUS,
-        KILL_CONFIRM_TIMEOUT = CONFIG.KILL_CONFIRM_TIMEOUT,
-        RECENT_KILL_GRACE    = CONFIG.RECENT_KILL_GRACE,
+        KILL_GRACE           = CONFIG.KILL_GRACE,
+        SCAN_THROTTLE        = CONFIG.SCAN_THROTTLE,
+        USE_KILLS_LEADERSTAT = CONFIG.USE_KILLS_LEADERSTAT,
     }
     if type(getgenv) == "function" then
         pcall(function() getgenv().VOID_HUB_CONFIG = payload end)
@@ -1420,9 +1526,9 @@ end)
 task.wait(0)
 
 -- ==================== ABOUT PAGE ====================
-lbl(pageAbout, "ASTERX // v4.2", UDim2.new(1, 0, 0, 28), UDim2.fromOffset(2, 4), 19, COLORS.purple, true)
+lbl(pageAbout, "ASTERX // v4.6", UDim2.new(1, 0, 0, 28), UDim2.fromOffset(2, 4), 19, COLORS.purple, true)
 local aboutTxt = lbl(pageAbout,
-    "ASTERX — Boundary Edition v4.2\n\n• Elaborate movement (Sine InOut Tween + variation + jitter)\n• Touch with real distance validation\n• Kill Competition: preserves last alive target, +1 per kill confirmed via HP poll\n• Disk persistence (config + coins/resets/knifeHits)\n• Animated procedural background (rotation + light sweep)\n• No persistent PlatformStand\n• Cleanup on Died/CharacterRemoving\n\nKeybind: INSERT (toggle).\nUse Calibration to test the detector boundary.",
+    "ASTERX — Boundary Edition v4.6\n\n• Elaborate movement (Sine InOut Tween + variation + jitter)\n• Touch with real distance validation\n• Kill Competition: preserves last alive target via attackedRecently (HP-independent), counter per-attack with optional Kills leaderstat sync\n• Disk persistence (config + coins/resets/knifeHits)\n• Animated procedural background (slowed for performance)\n• Throttled workspace scans (0.3s) + hot-path optimizations\n• No persistent PlatformStand\n• Cleanup on Died/CharacterRemoving\n\nKeybind: INSERT (toggle).\nUse Calibration to test the detector boundary.",
     UDim2.new(1, -4, 0, 260), UDim2.fromOffset(2, 38), 11, COLORS.muted, false)
 aboutTxt.TextWrapped = true
 aboutTxt.TextYAlignment = Enum.TextYAlignment.Top
@@ -1459,7 +1565,7 @@ startBtn.MouseButton1Click:Connect(function()
     if state.running then
         stopFarm(); toast("Farm stopped", COLORS.amber)
     else
-        startFarm(); toast("Farm started (ASTERX v4.2)", COLORS.green)
+        startFarm(); toast("Farm started (ASTERX v4.6)", COLORS.green)
     end
 end)
 
@@ -1495,7 +1601,7 @@ task.spawn(function()
             statCoins.Text  = tostring(state.stats.coins)
             statResets.Text = tostring(state.stats.resets)
             statSpeed.Text  = string.format("%.0f-%.0f", CONFIG.BASE_SPEED * (1 - CONFIG.SPEED_VAR), CONFIG.BASE_SPEED)
-            statKnife.Text  = tostring(state.stats.knifeHits)
+            statKnife.Text  = tostring(getKillsDisplay())
         end)
         task.wait(0.2)
     end
@@ -1510,7 +1616,21 @@ task.spawn(function()
 end)
 
 showPage("Farm")
-toast("ASTERX loaded (v4.2)", COLORS.purple)
+toast("ASTERX loaded (v4.6)", COLORS.purple)
+
+-- v4.6: pre-warm bag + round cache at load
+task.spawn(function()
+    for _ = 1, 10 do
+        if readBagFromUI() ~= nil then break end
+        task.wait(0.5)
+    end
+    -- Pre-scan container so first START FARM doesn't pay the full scan
+    inRound()
+    -- Pre-warm alive count if knife is enabled
+    if CONFIG.KNIFE_ENABLED then
+        countAliveTargets()
+    end
+end)
 
 local handle = {
     start = startFarm, stop = stopFarm,
@@ -1519,10 +1639,13 @@ local handle = {
     state = state, config = CONFIG,
     saveConfig = function() return writeJson(CONFIG_FILE, CONFIG) end,
     saveStats = saveStats,
+    getAliveCount = countAliveTargets,
+    getKillsDisplay = getKillsDisplay,
+    resetAttacked = resetAttacked,
 }
 ENV.ASTERX = handle
 ENV.VOID_HUB = handle
 
-print(string.format("[ASTERX] Loaded v4.2 | BASE_SPEED=%d | RADIUS=%.1f | JITTER=%.1f | AUTO_RESET=%s | KNIFE=%s",
+print(string.format("[ASTERX] Loaded v4.6 | BASE_SPEED=%d | RADIUS=%.1f | JITTER=%.1f | AUTO_RESET=%s | KNIFE=%s | KILL_GRACE=%.1fs",
     CONFIG.BASE_SPEED, CONFIG.TOUCH_RADIUS, CONFIG.JITTER,
-    tostring(CONFIG.AUTO_RESET), tostring(CONFIG.KNIFE_ENABLED)))
+    tostring(CONFIG.AUTO_RESET), tostring(CONFIG.KNIFE_ENABLED), CONFIG.KILL_GRACE))
