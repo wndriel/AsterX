@@ -79,7 +79,7 @@ end
 
 --// Config
 local DEFAULTS = {
-    BASE_SPEED   = 54,
+    BASE_SPEED   = 28,
     SPEED_VAR    = 0.15,
     TOUCH_RADIUS = 7.8,
     JITTER       = 1.8,
@@ -104,6 +104,7 @@ local CONFIG = {}
 for k, v in pairs(DEFAULTS) do CONFIG[k] = v end
 
 do
+    local configVersion = 1
     local loadedFromFile = false
     local fileCfg = readJsonWithFallback(CONFIG_FILE, LEGACY_CONFIG_FILE)
     if fileCfg then
@@ -112,6 +113,11 @@ do
                 CONFIG[k] = v
             end
         end
+        -- Move the old 52-stud starting speed to the new 28-stud default once.
+        if (tonumber(fileCfg._version) or 0) < configVersion
+            and tonumber(fileCfg.BASE_SPEED) == 52 then
+            CONFIG.BASE_SPEED = DEFAULTS.BASE_SPEED
+        end
         loadedFromFile = true
     end
     if not loadedFromFile and type(ENV.VOID_HUB_CONFIG) == "table" then
@@ -119,6 +125,9 @@ do
             if DEFAULTS[k] ~= nil and type(v) == type(DEFAULTS[k]) then
                 CONFIG[k] = v
             end
+        end
+        if tonumber(ENV.VOID_HUB_CONFIG.BASE_SPEED) == 52 then
+            CONFIG.BASE_SPEED = DEFAULTS.BASE_SPEED
         end
     end
 end
@@ -1366,7 +1375,7 @@ local function rowControl(parent, y, title, hint, min, max, step, getVal, setVal
     return box, apply
 end
 
-rowControl(pageCal, 0, "BASE SPEED", "Common boundary: 50-60 studs/s", 8, 120, 2,
+rowControl(pageCal, 0, "BASE SPEED", "Initial test speed: 28 studs/s", 8, 120, 2,
     function() return CONFIG.BASE_SPEED end,
     function(v) CONFIG.BASE_SPEED = v end)
 rowControl(pageCal, 68, "TOUCH RADIUS", "Common touch limit: 8.0 studs", 4, 20, 0.5,
@@ -1382,6 +1391,7 @@ rowControl(pageCal, 204, "POST-COIN DELAY", "Delay after collection (s)", 0.05, 
 local saveCal = btn(pageCal, "SAVE CONFIG", UDim2.new(1, 0, 0, 32), UDim2.fromOffset(0, 276))
 saveCal.MouseButton1Click:Connect(function()
     local payload = {
+        _version = 1,
         BASE_SPEED   = CONFIG.BASE_SPEED,
         TOUCH_RADIUS = CONFIG.TOUCH_RADIUS,
         JITTER       = CONFIG.JITTER,
